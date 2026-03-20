@@ -1,6 +1,4 @@
 import 'dart:math';
-import 'dart:typed_data';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,26 +11,27 @@ import '../widgets/section_header.dart';
 
 const int kModelInputSize = 224;
 const int kNumClasses = 15;
+const String kModelPath = 'assets/models/best_15_student_mobile.ptl';
 const String kLabelsPath = 'assets/data/labels.txt';
-const bool kUseFakeAnalysis = true;
+const bool kUseFakeAnalysis = false;
 const Duration kFakeAnalysisDelay = Duration(milliseconds: 650);
+const double kDiseaseConfidenceThreshold = 0.27;
 const List<String> kFallbackLabels = [
-  'Tomato - Early blight',
-  'Tomato - Late blight',
-  'Tomato - Leaf mold',
-  'Tomato - Septoria leaf spot',
-  'Tomato - Bacterial spot',
-  'Tomato - Mosaic virus',
-  'Potato - Early blight',
-  'Potato - Late blight',
-  'Pepper - Bacterial spot',
-  'Grape - Black rot',
-  'Apple - Scab',
+  'Apple - Apple scab',
+  'Apple - Black rot',
+  'Apple - Cedar apple rust',
+  'Apple - Healthy',
+  'Blueberry - Healthy',
+  'Cherry - Powdery mildew',
+  'Cherry - Healthy',
+  'Corn - Cercospora leaf spot / Gray leaf spot',
+  'Corn - Common rust',
   'Corn - Northern leaf blight',
-  'Strawberry - Leaf scorch',
-  'Soybean - Rust',
-  'Wheat - Leaf rust',
-  'Healthy leaf',
+  'Corn - Healthy',
+  'Grape - Black rot',
+  'Grape - Esca (Black Measles)',
+  'Grape - Leaf blight (Isariopsis leaf spot)',
+  'Grape - Healthy',
 ];
 
 class DetectionScreen extends StatefulWidget {
@@ -45,6 +44,7 @@ class DetectionScreen extends StatefulWidget {
 class _DetectionScreenState extends State<DetectionScreen> {
   final ImagePicker _picker = ImagePicker();
   ClassificationModel? _studentModel;
+  Future<void>? _modelLoadTask;
   List<String> _labels = [];
   XFile? _image;
   Uint8List? _imageBytes;
@@ -57,35 +57,51 @@ class _DetectionScreenState extends State<DetectionScreen> {
   @override
   void initState() {
     super.initState();
-    _loadModels();
+    _modelLoadTask = _loadModels();
   }
 
-  Future<void> _loadModels() async {
-    setState(() {
-      _loadingModel = true;
-      _error = null;
-    });
+  bool get _canAnalyze => kUseFakeAnalysis || kIsWeb || _studentModel != null;
+
+  Future<void> _loadModels({bool clearImageError = true}) async {
+    if (mounted) {
+      setState(() {
+        _loadingModel = true;
+        if (clearImageError) {
+          _error = null;
+        }
+      });
+    }
 
     try {
       final labelsRaw = await rootBundle.loadString(kLabelsPath);
-      _labels = labelsRaw
+      final labels = labelsRaw
           .split('\n')
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty)
           .toList();
+      ClassificationModel? loadedModel;
 
       if (!kUseFakeAnalysis && !kIsWeb) {
-        _studentModel = await PytorchLite.loadClassificationModel(
-          'assets/models/best_15_student_raw.pt',
+        loadedModel = await PytorchLite.loadClassificationModel(
+          kModelPath,
           kModelInputSize,
           kModelInputSize,
           kNumClasses,
           labelPath: kLabelsPath,
           ensureMatchingNumberOfClasses: false,
         );
+
+        if (loadedModel.labels.isEmpty) {
+          throw Exception('The model loaded without label metadata.');
+        }
       }
+
+      _labels = labels;
+      _studentModel = loadedModel;
     } catch (e) {
-      _error = 'Failed to load the model. ${e.toString()}';
+      _studentModel = null;
+      _error =
+          'Failed to initialize the disease model. ${e.toString()}';
     }
 
     if (mounted) {
@@ -95,8 +111,40 @@ class _DetectionScreenState extends State<DetectionScreen> {
     }
   }
 
+  Future<ClassificationModel> _ensureModelReady() async {
+    if (kUseFakeAnalysis || kIsWeb) {
+      throw Exception('Live model inference is not enabled on this platform.');
+    }
+
+    if (_studentModel != null) {
+      return _studentModel!;
+    }
+
+    final activeTask = _modelLoadTask;
+    if (activeTask != null) {
+      await activeTask;
+    }
+
+    if (_studentModel != null) {
+      return _studentModel!;
+    }
+
+    _modelLoadTask = _loadModels(clearImageError: false);
+    await _modelLoadTask;
+
+    final model = _studentModel;
+    if (model == null) {
+      throw Exception(
+        _error ??
+            'The disease model is still unavailable. Try the reload button and test again.',
+      );
+    }
+
+    return model;
+  }
+
   Future<void> _pickImage(ImageSource source) async {
-    if (_loadingModel || _predicting) return;
+    if (_predicting) return;
     final image = await _picker.pickImage(source: source, imageQuality: 92);
     if (image == null) return;
 
@@ -127,13 +175,10 @@ class _DetectionScreenState extends State<DetectionScreen> {
         return;
       }
 
-      final model = _studentModel;
-      if (model == null) {
-        throw Exception('Model is not ready yet.');
-      }
+      final model = await _ensureModelReady();
       final probs = await model.getImagePredictionListProbabilities(bytes);
 
-      if (probs == null || probs.isEmpty) {
+      if (probs.isEmpty) {
         throw Exception('Model returned no predictions.');
       }
 
@@ -165,9 +210,17 @@ class _DetectionScreenState extends State<DetectionScreen> {
 
   String _labelFor(int index) {
     if (index < _labels.length) {
-      return _labels[index];
+      return _normalizeLabel(_labels[index]);
     }
     return 'Class $index';
+  }
+
+  String _normalizeLabel(String label) {
+    return label
+        .replaceAll('___', ' - ')
+        .replaceAll('_', ' ')
+        .replaceAll('  ', ' ')
+        .trim();
   }
 
   _FakeAnalysis _generateFakeAnalysis() {
@@ -227,13 +280,40 @@ class _DetectionScreenState extends State<DetectionScreen> {
 
   List<String> _usableLabels() {
     final cleaned = _labels
-        .map((label) => label.trim())
+        .map((label) => _normalizeLabel(label))
         .where(
           (label) =>
               label.isNotEmpty && !label.toLowerCase().startsWith('class '),
         )
         .toList();
     return cleaned.isEmpty ? kFallbackLabels : cleaned;
+  }
+
+  _DiagnosisSummary? get _summary {
+    if (_predictions.isEmpty) {
+      return null;
+    }
+
+    final best = _predictions.first;
+    final isLowConfidence = _predictions.every(
+      (entry) => entry.probability < kDiseaseConfidenceThreshold,
+    );
+
+    if (isLowConfidence) {
+      return _DiagnosisSummary(
+        title: 'Likely no strong disease pattern detected',
+        message:
+            'All top predictions are below ${(kDiseaseConfidenceThreshold * 100).toStringAsFixed(0)}%, so this leaf may be healthy or outside the trained disease set.',
+        accentColor: Colors.green,
+      );
+    }
+
+    return _DiagnosisSummary(
+      title: 'Most likely: ${best.label}',
+      message:
+          'This prediction has the highest confidence at ${(best.probability * 100).toStringAsFixed(1)}%. Review the top 5 results below before acting.',
+      accentColor: Colors.deepOrange,
+    );
   }
 
   @override
@@ -274,10 +354,12 @@ class _DetectionScreenState extends State<DetectionScreen> {
                     const SizedBox(height: 10),
                     Text(
                       _loadingModel
-                          ? 'Loading model...'
-                          : 'Choose a clear leaf photo for best accuracy.',
+                          ? 'Loading disease model...'
+                          : (_canAnalyze
+                              ? 'Choose a clear leaf photo for best accuracy.'
+                              : 'Model unavailable right now. Reload the model to continue.'),
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurface.withOpacity(0.7),
+                        color: scheme.onSurface.withValues(alpha: 0.7),
                       ),
                     ),
                     const SizedBox(height: 16),
@@ -286,18 +368,29 @@ class _DetectionScreenState extends State<DetectionScreen> {
                       runSpacing: 12,
                       children: [
                         ElevatedButton.icon(
-                          onPressed: _loadingModel || _predicting
+                          onPressed: _loadingModel || _predicting || !_canAnalyze
                               ? null
                               : () => _pickImage(ImageSource.camera),
                           icon: const Icon(Icons.camera_alt_rounded),
                           label: const Text('Camera'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: _loadingModel || _predicting
+                          onPressed: _loadingModel || _predicting || !_canAnalyze
                               ? null
                               : () => _pickImage(ImageSource.gallery),
                           icon: const Icon(Icons.photo_library_rounded),
                           label: const Text('Upload'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _loadingModel
+                              ? null
+                              : () {
+                                  _modelLoadTask = _loadModels();
+                                },
+                          icon: const Icon(Icons.refresh_rounded),
+                          label: Text(
+                            _studentModel == null ? 'Reload model' : 'Refresh model',
+                          ),
                         ),
                       ],
                     ),
@@ -355,7 +448,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
                           'No image yet',
                           style: Theme.of(context).textTheme.bodySmall
                               ?.copyWith(
-                                color: scheme.onSurface.withOpacity(0.6),
+                                color: scheme.onSurface.withValues(alpha: 0.6),
                               ),
                         ),
                       ),
@@ -368,7 +461,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
                               'Loading image...',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(
-                                    color: scheme.onSurface.withOpacity(0.6),
+                                    color: scheme.onSurface.withValues(alpha: 0.6),
                                   ),
                             ),
                           ),
@@ -380,16 +473,28 @@ class _DetectionScreenState extends State<DetectionScreen> {
           Row(
             children: [
               Icon(
-                _predicting ? Icons.hourglass_bottom : Icons.verified_outlined,
+                _predicting
+                    ? Icons.hourglass_bottom
+                    : (_canAnalyze
+                        ? Icons.verified_outlined
+                        : Icons.warning_amber_rounded),
                 color: _predicting
                     ? scheme.secondary
-                    : scheme.primary.withOpacity(0.8),
+                    : (_canAnalyze
+                        ? scheme.primary.withValues(alpha: 0.8)
+                        : scheme.error),
               ),
               const SizedBox(width: 8),
               Text(
-                _predicting ? 'Running inference...' : 'Ready for analysis',
+                _predicting
+                    ? 'Running inference...'
+                    : (_loadingModel
+                        ? 'Preparing disease model...'
+                        : (_canAnalyze
+                            ? 'Ready for analysis'
+                            : 'Model needs to be reloaded')),
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurface.withOpacity(0.7),
+                  color: scheme.onSurface.withValues(alpha: 0.7),
                 ),
               ),
             ],
@@ -417,22 +522,37 @@ class _DetectionScreenState extends State<DetectionScreen> {
             ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 12),
+          if (_summary != null) ...[
+            _SummaryBanner(summary: _summary!),
+            const SizedBox(height: 14),
+          ],
           if (_predictions.isEmpty)
             Text(
               'Upload a leaf photo to see probabilities.',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onSurface.withOpacity(0.7),
+                color: scheme.onSurface.withValues(alpha: 0.7),
               ),
             )
           else
             Column(
               children: _predictions
+                  .asMap()
                   .map(
-                    (entry) => Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _PredictionRow(entry: entry),
+                    (index, entry) => MapEntry(
+                      index,
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: _PredictionRow(
+                          entry: entry,
+                          rank: index + 1,
+                          highlighted: index == 0 &&
+                              entry.probability >=
+                                  kDiseaseConfidenceThreshold,
+                        ),
+                      ),
                     ),
                   )
+                  .values
                   .toList(),
             ),
           if (_insights.isNotEmpty) ...[
@@ -454,46 +574,127 @@ class _DetectionScreenState extends State<DetectionScreen> {
 }
 
 class _PredictionRow extends StatelessWidget {
-  const _PredictionRow({required this.entry});
+  const _PredictionRow({
+    required this.entry,
+    required this.rank,
+    required this.highlighted,
+  });
 
   final _PredictionEntry entry;
+  final int rank;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final value = entry.probability.clamp(0, 1).toDouble();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                entry.label,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ),
-            Text(
-              '${(value * 100).toStringAsFixed(1)}% probability',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onSurface.withOpacity(0.7),
-              ),
-            ),
-          ],
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: highlighted
+            ? scheme.secondary.withValues(alpha: 0.12)
+            : scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: highlighted
+              ? scheme.secondary.withValues(alpha: 0.45)
+              : scheme.outlineVariant.withValues(alpha: 0.35),
         ),
-        const SizedBox(height: 6),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: LinearProgressIndicator(
-            minHeight: 8,
-            value: value,
-            backgroundColor: scheme.onSurface.withOpacity(0.08),
-            color: scheme.secondary,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: highlighted
+                      ? scheme.secondary
+                      : scheme.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '$rank',
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: highlighted ? Colors.white : scheme.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  entry.label,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: highlighted ? scheme.secondary : null,
+                  ),
+                ),
+              ),
+              Text(
+                '${(value * 100).toStringAsFixed(1)}%',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurface.withValues(alpha: 0.7),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
           ),
-        ),
-      ],
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(
+              minHeight: 8,
+              value: value,
+              backgroundColor: scheme.onSurface.withValues(alpha: 0.08),
+              color: highlighted ? scheme.secondary : scheme.primary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryBanner extends StatelessWidget {
+  const _SummaryBanner({required this.summary});
+
+  final _DiagnosisSummary summary;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final accent = summary.accentColor;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: accent.withValues(alpha: 0.30)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            summary.title,
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: accent == Colors.green ? scheme.primary : accent,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            summary.message,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: scheme.onSurface.withValues(alpha: 0.75),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -509,9 +710,9 @@ class _InsightChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: scheme.primary.withOpacity(0.08),
+        color: scheme.primary.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: scheme.primary.withOpacity(0.12)),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.12)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -519,7 +720,7 @@ class _InsightChip extends StatelessWidget {
           Text(
             '${insight.label}: ',
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              color: scheme.onSurface.withOpacity(0.6),
+              color: scheme.onSurface.withValues(alpha: 0.6),
             ),
           ),
           Text(
@@ -553,4 +754,16 @@ class _FakeInsight {
 
   final String label;
   final String value;
+}
+
+class _DiagnosisSummary {
+  const _DiagnosisSummary({
+    required this.title,
+    required this.message,
+    required this.accentColor,
+  });
+
+  final String title;
+  final String message;
+  final Color accentColor;
 }

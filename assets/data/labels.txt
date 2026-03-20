@@ -1,15 +1,15 @@
-Class 0
-Class 1
-Class 2
-Class 3
-Class 4
-Class 5
-Class 6
-Class 7
-Class 8
-Class 9
-Class 10
-Class 11
-Class 12
-Class 13
-Class 14
+Apple___Apple_scab
+Apple___Black_rot
+Apple___Cedar_apple_rust
+Apple___healthy
+Blueberry___healthy
+Cherry___Powdery_mildew
+Cherry___healthy
+Corn___Cercospora_leaf_spot Gray_leaf_spot
+Corn___Common_rust
+Corn___Northern_Leaf_Blight
+Corn___healthy
+Grape___Black_rot
+Grape___Esca_(Black_Measles)
+Grape___Leaf_blight_(Isariopsis_Leaf_Spot)
+Grape___healthy
