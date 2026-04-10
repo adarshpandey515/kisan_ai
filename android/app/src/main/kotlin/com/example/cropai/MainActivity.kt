@@ -1,4 +1,4 @@
-package com.example.cropai
+package com.example.kisanai
 
 import io.flutter.embedding.android.FlutterActivity
 

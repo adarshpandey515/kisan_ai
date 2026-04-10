@@ -21,21 +21,24 @@ class MarketPreferences {
     required this.district,
     required this.date,
     required this.selectedCommodities,
+    required this.commoditiesCustomized,
   });
 
   final String state;
   final String district;
   final DateTime date;
   final List<String> selectedCommodities;
+  final bool commoditiesCustomized;
 
   static final DateTime _defaultDate = DateTime.now();
 
   static MarketPreferences defaults() {
     return MarketPreferences(
-      state: 'Maharashtra',
-      district: 'Palghar',
+      state: '',
+      district: '',
       date: DateTime(_defaultDate.year, _defaultDate.month, _defaultDate.day),
-      selectedCommodities: kDefaultCommodityWatchlist,
+      selectedCommodities: kDefaultCommodityWatchlist.take(3).toList(),
+      commoditiesCustomized: false,
     );
   }
 
@@ -44,12 +47,14 @@ class MarketPreferences {
     String? district,
     DateTime? date,
     List<String>? selectedCommodities,
+    bool? commoditiesCustomized,
   }) {
     return MarketPreferences(
       state: state ?? this.state,
       district: district ?? this.district,
       date: date ?? this.date,
       selectedCommodities: selectedCommodities ?? this.selectedCommodities,
+      commoditiesCustomized: commoditiesCustomized ?? this.commoditiesCustomized,
     );
   }
 }
@@ -143,6 +148,16 @@ class MarketSnapshot {
   final List<String> availableCommodities;
 }
 
+class MarketAvailability {
+  const MarketAvailability({
+    required this.districtDates,
+    required this.stateDates,
+  });
+
+  final List<DateTime> districtDates;
+  final List<DateTime> stateDates;
+}
+
 class MarketDataService {
   MarketDataService._();
 
@@ -154,6 +169,7 @@ class MarketDataService {
   static const String _districtKey = 'market_district';
   static const String _dateKey = 'market_date';
   static const String _commoditiesKey = 'market_selected_commodities';
+  static const String _commodityCustomizedKey = 'market_commodities_customized';
   static const int _defaultLimit = 1000;
 
   static final ValueNotifier<int> marketPreferencesVersion =
@@ -175,14 +191,24 @@ class MarketDataService {
     final date = dateValue == null
         ? defaults.date
         : DateTime.tryParse(dateValue) ?? defaults.date;
+    final customized = preferences.getBool(_commodityCustomizedKey) ?? false;
     final selected = preferences.getStringList(_commoditiesKey);
+    
+    List<String> commodities;
+    if (customized && selected != null && selected.isNotEmpty) {
+      // User has customized selection, use saved
+      commodities = selected;
+    } else {
+      // Use default top 3
+      commodities = kDefaultCommodityWatchlist.take(3).toList();
+    }
+    
     return MarketPreferences(
       state: state,
       district: district,
       date: DateTime(date.year, date.month, date.day),
-      selectedCommodities: selected == null || selected.isEmpty
-          ? kDefaultCommodityWatchlist
-          : selected,
+      selectedCommodities: commodities,
+      commoditiesCustomized: customized,
     );
   }
 
@@ -195,6 +221,7 @@ class MarketDataService {
       _commoditiesKey,
       value.selectedCommodities.toSet().toList(),
     );
+    await preferences.setBool(_commodityCustomizedKey, value.commoditiesCustomized);
     marketPreferencesVersion.value++;
   }
 
@@ -206,13 +233,13 @@ class MarketDataService {
         .toSet()
         .toList()
       ..sort();
-    if (!states.contains('Maharashtra')) {
-      states.insert(0, 'Maharashtra');
-    }
     return states;
   }
 
   static Future<List<String>> fetchDistricts(String state) async {
+    if (state.trim().isEmpty) {
+      return const [];
+    }
     final records = await _fetchRecordsRaw(
       limit: _defaultLimit,
       filters: {'state': state},
@@ -223,9 +250,6 @@ class MarketDataService {
         .toSet()
         .toList()
       ..sort();
-    if (state == 'Maharashtra' && !districts.contains('Palghar')) {
-      districts.insert(0, 'Palghar');
-    }
     return districts;
   }
 
@@ -248,6 +272,9 @@ class MarketDataService {
   static Future<List<MarketPriceRecord>> fetchPrices(
     MarketPreferences preferences,
   ) async {
+    if (preferences.state.trim().isEmpty || preferences.district.trim().isEmpty) {
+      return const [];
+    }
     final records = await _fetchRecordsRaw(
       limit: _defaultLimit,
       filters: {
@@ -266,7 +293,6 @@ class MarketDataService {
   static Future<MarketSnapshot> loadSnapshot() async {
     final preferences = await loadPreferences();
     final allRecords = await fetchPrices(preferences);
-    final catalog = await fetchCommodityCatalog();
     final watchlist = filterByCommodities(
       allRecords,
       preferences.selectedCommodities,
@@ -275,7 +301,34 @@ class MarketDataService {
       preferences: preferences,
       records: allRecords,
       watchlistRecords: watchlist,
-      availableCommodities: catalog,
+      availableCommodities: const [],
+    );
+  }
+
+  static Future<MarketAvailability> fetchAvailability({
+    required String state,
+    required String district,
+  }) async {
+    if (state.trim().isEmpty || district.trim().isEmpty) {
+      return const MarketAvailability(districtDates: [], stateDates: []);
+    }
+    final districtRecords = await _fetchRecordsRaw(
+      limit: _defaultLimit,
+      filters: {
+        'state': state,
+        'district': district,
+      },
+    );
+    final stateRecords = districtRecords.isEmpty
+        ? await _fetchRecordsRaw(
+            limit: _defaultLimit,
+            filters: {'state': state},
+          )
+        : districtRecords;
+
+    return MarketAvailability(
+      districtDates: _extractDates(districtRecords),
+      stateDates: _extractDates(stateRecords),
     );
   }
 
@@ -319,6 +372,19 @@ class MarketDataService {
     final day = value.day.toString().padLeft(2, '0');
     final month = value.month.toString().padLeft(2, '0');
     return '$day/$month/${value.year}';
+  }
+
+  static List<DateTime> _extractDates(List<Map<String, dynamic>> records) {
+    final dates = records
+        .map(
+          (record) => MarketPriceRecord._parseArrivalDate(
+            _readField(record, 'arrival_date', 'Arrival_Date'),
+          ),
+        )
+        .toSet()
+        .toList()
+      ..sort((a, b) => b.compareTo(a));
+    return dates;
   }
 
   static Future<List<Map<String, dynamic>>> _fetchRecordsRaw({

@@ -4,17 +4,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:provider/provider.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
+import '../l10n/app_localizations.dart';
+import '../services/language_provider.dart';
 import '../widgets/app_background.dart';
 import '../widgets/delayed_reveal.dart';
 import '../widgets/feature_card.dart';
 import '../widgets/section_header.dart';
 
 const bool kEnableChatbot = true;
-const String kGroqModel = 'qwen/qwen3-32b';
+const String kGroqModel = 'groq/compound-mini';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
@@ -25,7 +28,7 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   final _controller = TextEditingController();
-  final _service = GroqChatService();
+  late GroqChatService _service;
   final _speechToText = SpeechToText();
   final _tts = FlutterTts();
   final Set<String> _availableSpeechLocaleIds = <String>{};
@@ -41,6 +44,8 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    final languageProvider = Provider.of<LanguageProvider>(context, listen: false);
+    _service = GroqChatService(languageCode: languageProvider.languageCode);
     _initializeVoice();
   }
 
@@ -54,6 +59,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _initializeVoice() async {
     try {
+      final languageProvider = Provider.of<LanguageProvider>(context, listen: false);
       final available = await _speechToText.initialize(
         onStatus: _handleSpeechStatus,
         onError: _handleSpeechError,
@@ -62,12 +68,15 @@ class _ChatScreenState extends State<ChatScreen> {
       _availableSpeechLocaleIds
         ..clear()
         ..addAll(locales.map((locale) => locale.localeId));
+      
+      _selectedSpeechLocaleId = languageProvider.getSTTLocaleId(languageProvider.languageCode);
+      
       if (!_availableSpeechLocaleIds.contains(_selectedSpeechLocaleId)) {
         _selectedSpeechLocaleId = _preferredSpeechLocaleId();
       }
 
       await _tts.awaitSpeakCompletion(true);
-      await _tts.setLanguage(_ttsLocaleIdForText('नमस्ते'));
+      await _tts.setLanguage(languageProvider.getTTSLocaleId(languageProvider.languageCode));
       await _tts.setSpeechRate(0.42);
       await _tts.setPitch(1.0);
       _tts.setCompletionHandler(() {
@@ -89,7 +98,7 @@ class _ChatScreenState extends State<ChatScreen> {
         setState(() {
           _isSpeaking = false;
           _speakingText = null;
-          _error = 'Text-to-speech failed: $message';
+          _error = AppLocalizations.of(context)!.error;
         });
       });
 
@@ -107,20 +116,17 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   String _preferredSpeechLocaleId() {
-    for (final option in _speechLocaleOptions) {
-      if (_availableSpeechLocaleIds.contains(option.localeId)) {
-        return option.localeId;
-      }
+    final languageProvider = Provider.of<LanguageProvider>(context, listen: false);
+    final localeId = languageProvider.getSTTLocaleId(languageProvider.languageCode);
+    if (_availableSpeechLocaleIds.contains(localeId)) {
+      return localeId;
     }
     return 'en-IN';
   }
 
   String _ttsLocaleIdForText(String text) {
-    final hasDevanagari = RegExp(r'[\u0900-\u097F]').hasMatch(text);
-    if (hasDevanagari) {
-      return _selectedSpeechLocaleId.startsWith('mr') ? 'mr-IN' : 'hi-IN';
-    }
-    return 'en-IN';
+    final languageProvider = Provider.of<LanguageProvider>(context, listen: false);
+    return languageProvider.getTTSLocaleId(languageProvider.languageCode);
   }
 
   void _handleSpeechStatus(String status) {
@@ -134,7 +140,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted) return;
     setState(() {
       _isListening = false;
-      _error = 'Voice input failed: ${error.errorMsg}';
+      _error = '${AppLocalizations.of(context)!.error}: ${error.errorMsg}';
     });
   }
 
@@ -261,6 +267,9 @@ class _ChatScreenState extends State<ChatScreen> {
     });
 
     try {
+      final languageProvider = Provider.of<LanguageProvider>(context, listen: false);
+      _service.languageCode = languageProvider.languageCode;
+      
       final response = await _service.send(text, _messages);
       setState(() {
         _messages.add(ChatMessage(role: ChatRole.assistant, content: response));
@@ -277,9 +286,20 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  String _getVoiceLocaleLabel(String localeId) {
+    return {
+      'en-IN': 'English',
+      'hi-IN': 'हिंदी',
+      'mr-IN': 'मराठी',
+      'gu-IN': 'ગુજરાતી',
+    }[localeId] ?? localeId;
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final languageProvider = Provider.of<LanguageProvider>(context);
 
     if (!kEnableChatbot) {
       return AppBackground(
@@ -370,10 +390,9 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Row(
               children: [
                 Expanded(
-                  child: const SectionHeader(
-                    title: 'AI Agronomy Chat',
-                    subtitle:
-                        'Ask for disease treatment steps and crop advice.',
+                  child: SectionHeader(
+                    title: l10n.chatWithAI,
+                    subtitle: l10n.askAnything,
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -383,7 +402,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       : (_latestAssistantMessage == null || _sending
                       ? null
                       : () => _speakText(_latestAssistantMessage!)),
-                  tooltip: _isSpeaking ? 'Stop speaking' : 'Speak latest reply',
+                  tooltip: _isSpeaking ? l10n.stopSpeaking : 'Speak latest reply',
                   icon: Icon(
                     _isSpeaking
                         ? Icons.stop_circle_outlined
@@ -409,27 +428,69 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
+            child: Column(
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    l10n.selectLanguage,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final locale in languageProvider.supportedLocales)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ChoiceChip(
+                            label: Text(languageProvider.getLanguageName(locale.languageCode)),
+                            selected: languageProvider.languageCode == locale.languageCode,
+                            onSelected: (selected) {
+                              if (selected) {
+                                languageProvider.setLanguage(locale.languageCode);
+                                setState(() {
+                                  _selectedSpeechLocaleId = languageProvider.getSTTLocaleId(locale.languageCode);
+                                  _service.languageCode = locale.languageCode;
+                                });
+                              }
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
             child: Align(
               alignment: Alignment.centerLeft,
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
-                child: SegmentedButton<String>(
-                  segments: _speechLocaleOptions
-                      .map(
-                        (option) => ButtonSegment<String>(
-                          value: option.localeId,
-                          label: Text(option.label),
-                          icon: const Icon(Icons.record_voice_over_rounded),
+                child: Row(
+                  children: [
+                    for (final localeId in ['en-IN', 'hi-IN', 'mr-IN', 'gu-IN'])
+                      if (_availableSpeechLocaleIds.contains(localeId))
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: FilterChip(
+                            label: Text(_getVoiceLocaleLabel(localeId)),
+                            selected: _selectedSpeechLocaleId == localeId,
+                            onSelected: (selected) {
+                              if (selected) {
+                                setState(() {
+                                  _selectedSpeechLocaleId = localeId;
+                                });
+                              }
+                            },
+                            avatar: const Icon(Icons.record_voice_over_rounded),
+                          ),
                         ),
-                      )
-                      .toList(),
-                  selected: {_selectedSpeechLocaleId},
-                  onSelectionChanged: (selection) {
-                    final localeId = selection.first;
-                    setState(() {
-                      _selectedSpeechLocaleId = localeId;
-                    });
-                  },
+                  ],
                 ),
               ),
             ),
@@ -499,7 +560,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             tooltip: _isSpeaking &&
                                     _speakingText ==
                                         _plainTextForSpeech(message.content)
-                                ? 'Stop speaking'
+                                ? l10n.stopSpeaking
                                 : 'Speak message',
                             icon: Icon(
                               _isSpeaking &&
@@ -524,7 +585,7 @@ class _ChatScreenState extends State<ChatScreen> {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  'Listening... speak now.',
+                  l10n.listening,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: scheme.secondary,
                     fontWeight: FontWeight.w600,
@@ -540,7 +601,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: TextButton.icon(
                   onPressed: _stopSpeaking,
                   icon: const Icon(Icons.stop_circle_outlined),
-                  label: const Text('Stop speaking'),
+                  label: Text(l10n.stopSpeaking),
                 ),
               ),
             ),
@@ -550,7 +611,7 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 IconButton.filledTonal(
                   onPressed: _sending ? null : _toggleListening,
-                  tooltip: _isListening ? 'Stop listening' : 'Voice input',
+                  tooltip: _isListening ? 'Stop listening' : l10n.voiceInput,
                   icon: Icon(
                     _isListening ? Icons.mic_off_rounded : Icons.mic_rounded,
                   ),
@@ -564,10 +625,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _sendMessage(),
                     decoration: InputDecoration(
-                      hintText:
-                          _voiceReady
-                              ? 'Type or use the mic for crop questions'
-                              : 'Ask about symptoms, sprays, or nutrient plans',
+                      hintText: l10n.typeMessage,
                     ),
                   ),
                 ),
@@ -643,21 +701,11 @@ List<InlineSpan> _messageSpans(
   return spans;
 }
 
-const List<_SpeechLocaleOption> _speechLocaleOptions = [
-  _SpeechLocaleOption(localeId: 'hi-IN', label: 'Hindi'),
-  _SpeechLocaleOption(localeId: 'mr-IN', label: 'Marathi'),
-  _SpeechLocaleOption(localeId: 'en-IN', label: 'English'),
-];
-
-class _SpeechLocaleOption {
-  const _SpeechLocaleOption({required this.localeId, required this.label});
-
-  final String localeId;
-  final String label;
-}
-
 class GroqChatService {
   static final _client = http.Client();
+  String languageCode = 'en';
+
+  GroqChatService({this.languageCode = 'en'});
 
   Future<String> send(String prompt, List<ChatMessage> history) async {
     final apiKey = dotenv.env['GROQ_API_KEY']?.trim() ?? '';
@@ -667,11 +715,23 @@ class GroqChatService {
 
     final url = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
 
+    final languageNames = {
+      'en': 'English',
+      'hi': 'Hindi',
+      'mr': 'Marathi',
+      'gu': 'Gujarati',
+    };
+
     final messages = <Map<String, String>>[
       {
         'role': 'system',
         'content':
-            'You are an agronomy assistant. Give concise, practical farming advice. Ask clarifying questions when needed. Do not output chain-of-thought, reasoning, or <think> tags. Return only the final answer for the user.',
+            'You are an agronomy assistant for Indian farmers. Language: ${languageNames[languageCode] ?? 'English'}. '
+            'Always respond in ${languageNames[languageCode] ?? 'English'} language. '
+            'For real-time information (market prices, weather, disease outbreaks, fertilizer costs, government schemes), use web search tools. '
+            'Give concise, practical farming advice. Do not use tables or diagrams - reply in normal text only. '
+            'Do not answer questions unrelated to farming or crops. '
+            'If unsure, say you do not know and can only help with farming and crop-related topics.',
       },
       ...history.map(
         (message) => {
@@ -682,18 +742,27 @@ class GroqChatService {
       {'role': 'user', 'content': prompt},
     ];
 
+    final requestBody = {
+      'model': 'groq/compound',
+      'messages': messages,
+      'temperature': 0.7,
+      'max_completion_tokens': 1024,
+      'top_p': 1,
+      'stream': false,
+      'compound_custom': {
+        'tools': {
+          'enabled_tools': ['web_search', 'visit_website']
+        }
+      }
+    };
+
     final response = await _client.post(
       url,
       headers: {
         'Authorization': 'Bearer $apiKey',
         'Content-Type': 'application/json',
       },
-      body: jsonEncode({
-        'model': kGroqModel,
-        'messages': messages,
-        'temperature': 0.4,
-        'max_tokens': 512,
-      }),
+      body: jsonEncode(requestBody),
     );
 
     if (response.statusCode < 200 || response.statusCode >= 300) {

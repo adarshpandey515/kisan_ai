@@ -1,20 +1,25 @@
+import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:pytorch_lite/pytorch_lite.dart';
 
+import '../l10n/app_localizations.dart';
 import '../widgets/app_background.dart';
 import '../widgets/delayed_reveal.dart';
 import '../widgets/section_header.dart';
 
 const int kModelInputSize = 224;
-const int kNumClasses = 15;
-const String kModelPath = 'assets/models/best_15_student_mobile.ptl';
 const String kLabelsPath = 'assets/data/labels.txt';
+const String kModelManifestPath = 'assets/models/model_manifest.json';
 const bool kUseFakeAnalysis = false;
 const Duration kFakeAnalysisDelay = Duration(milliseconds: 650);
+const String kHFModelUrl = 'https://router.huggingface.co/hf-inference/models/wambugu71/crop_leaf_diseases_vit';
+const String kTraditionalCropsModelId = 'huggingface_traditional_crops';
 const double kDiseaseConfidenceThreshold = 0.27;
 const List<String> kFallbackLabels = [
   'Apple - Apple scab',
@@ -43,16 +48,21 @@ class DetectionScreen extends StatefulWidget {
 
 class _DetectionScreenState extends State<DetectionScreen> {
   final ImagePicker _picker = ImagePicker();
-  ClassificationModel? _studentModel;
+  ClassificationModel? _activeModel;
   Future<void>? _modelLoadTask;
+  List<_ModelOption> _modelOptions = const [];
+  _ModelOption? _selectedModel;
   List<String> _labels = [];
   XFile? _image;
   Uint8List? _imageBytes;
   bool _loadingModel = true;
   bool _predicting = false;
+  bool _loadingTreatment = false;
   String? _error;
+  String? _treatmentAdvice;
   List<_PredictionEntry> _predictions = [];
   List<_FakeInsight> _insights = [];
+  bool _usingHFModel = false;
 
   @override
   void initState() {
@@ -60,7 +70,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     _modelLoadTask = _loadModels();
   }
 
-  bool get _canAnalyze => kUseFakeAnalysis || kIsWeb || _studentModel != null;
+  bool get _canAnalyze => kUseFakeAnalysis || kIsWeb || _activeModel != null || _usingHFModel;
 
   Future<void> _loadModels({bool clearImageError = true}) async {
     if (mounted) {
@@ -74,32 +84,72 @@ class _DetectionScreenState extends State<DetectionScreen> {
 
     try {
       final labelsRaw = await rootBundle.loadString(kLabelsPath);
-      final labels = labelsRaw
+      final fallbackLabels = labelsRaw
           .split('\n')
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty)
           .toList();
-      ClassificationModel? loadedModel;
+      final manifestRaw = await rootBundle.loadString(kModelManifestPath);
+      final manifestList = jsonDecode(manifestRaw) as List<dynamic>;
+      final options = manifestList
+          .whereType<Map<String, dynamic>>()
+          .map(_ModelOption.fromJson)
+          .toList();
 
-      if (!kUseFakeAnalysis && !kIsWeb) {
-        loadedModel = await PytorchLite.loadClassificationModel(
-          kModelPath,
-          kModelInputSize,
-          kModelInputSize,
-          kNumClasses,
-          labelPath: kLabelsPath,
-          ensureMatchingNumberOfClasses: false,
-        );
-
-        if (loadedModel.labels.isEmpty) {
-          throw Exception('The model loaded without label metadata.');
-        }
+      if (options.isEmpty) {
+        throw Exception('No mobile model options were found in the manifest.');
       }
 
-      _labels = labels;
-      _studentModel = loadedModel;
+      // Add Traditional Crops (HF) option
+      final hfOption = _ModelOption(
+        id: kTraditionalCropsModelId,
+        displayName: 'Traditional Crops (AI Powered)',
+        assetPath: '',
+        labels: const [
+          'Corn - Cercospora leaf spot',
+          'Corn - Common rust',
+          'Corn - Northern leaf blight',
+          'Corn - Healthy',
+          'Potato - Early blight',
+          'Potato - Late blight',
+          'Potato - Healthy',
+          'Rice - Brown spot',
+          'Rice - Leaf blast',
+          'Rice - Healthy',
+          'Wheat - Powdery mildew',
+          'Wheat - Leaf rust',
+          'Wheat - Healthy',
+        ],
+        numClasses: 13,
+      );
+
+      final nextSelected = _selectedModel == null
+          ? options.first
+          : options.firstWhere(
+              (option) => option.id == _selectedModel!.id,
+              orElse: () => options.first,
+            );
+      ClassificationModel? loadedModel;
+
+      if (!kUseFakeAnalysis && !kIsWeb && nextSelected.id != kTraditionalCropsModelId) {
+        loadedModel = await PytorchLite.loadClassificationModel(
+          nextSelected.assetPath,
+          kModelInputSize,
+          kModelInputSize,
+          nextSelected.numClasses,
+          ensureMatchingNumberOfClasses: false,
+        );
+      }
+
+      options.add(hfOption);
+      _modelOptions = options;
+      _selectedModel = nextSelected;
+      _labels = nextSelected.labels.isEmpty
+          ? fallbackLabels
+          : nextSelected.labels;
+      _activeModel = nextSelected.id != kTraditionalCropsModelId ? loadedModel : null;
     } catch (e) {
-      _studentModel = null;
+      _activeModel = null;
       _error =
           'Failed to initialize the disease model. ${e.toString()}';
     }
@@ -116,8 +166,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
       throw Exception('Live model inference is not enabled on this platform.');
     }
 
-    if (_studentModel != null) {
-      return _studentModel!;
+    if (_activeModel != null) {
+      return _activeModel!;
     }
 
     final activeTask = _modelLoadTask;
@@ -125,14 +175,14 @@ class _DetectionScreenState extends State<DetectionScreen> {
       await activeTask;
     }
 
-    if (_studentModel != null) {
-      return _studentModel!;
+    if (_activeModel != null) {
+      return _activeModel!;
     }
 
     _modelLoadTask = _loadModels(clearImageError: false);
     await _modelLoadTask;
 
-    final model = _studentModel;
+    final model = _activeModel;
     if (model == null) {
       throw Exception(
         _error ??
@@ -154,6 +204,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
       _predicting = true;
       _predictions = [];
       _insights = [];
+      _treatmentAdvice = null;
       _error = null;
     });
 
@@ -171,7 +222,14 @@ class _DetectionScreenState extends State<DetectionScreen> {
         setState(() {
           _predictions = analysis.predictions;
           _insights = analysis.insights;
+          _treatmentAdvice = null;
         });
+        return;
+      }
+
+      // Use Hugging Face API if Traditional Crops model is selected
+      if (_usingHFModel) {
+        await _runHFInference(bytes);
         return;
       }
 
@@ -194,7 +252,9 @@ class _DetectionScreenState extends State<DetectionScreen> {
       setState(() {
         _predictions = entries.take(5).toList();
         _insights = [];
+        _treatmentAdvice = null;
       });
+      await _loadTreatmentAdvice();
     } catch (e) {
       setState(() {
         _error = e.toString();
@@ -289,36 +349,273 @@ class _DetectionScreenState extends State<DetectionScreen> {
     return cleaned.isEmpty ? kFallbackLabels : cleaned;
   }
 
-  _DiagnosisSummary? get _summary {
+  bool _isHealthyLabel(String label) {
+    return label.toLowerCase().contains('healthy');
+  }
+
+  _PredictionEntry? get _bestPrediction =>
+      _predictions.isEmpty ? null : _predictions.first;
+
+  _PredictionEntry? get _bestDiseasePrediction {
+    for (final prediction in _predictions) {
+      if (!_isHealthyLabel(prediction.label)) {
+        return prediction;
+      }
+    }
+    return null;
+  }
+
+  _DiagnosisSummary? _buildSummary(AppLocalizations l10n) {
     if (_predictions.isEmpty) {
       return null;
     }
 
     final best = _predictions.first;
-    final isLowConfidence = _predictions.every(
-      (entry) => entry.probability < kDiseaseConfidenceThreshold,
-    );
-
-    if (isLowConfidence) {
+    if (_isHealthyLabel(best.label)) {
       return _DiagnosisSummary(
-        title: 'Likely no strong disease pattern detected',
+        title: 'Leaf looks healthy',
         message:
-            'All top predictions are below ${(kDiseaseConfidenceThreshold * 100).toStringAsFixed(0)}%, so this leaf may be healthy or outside the trained disease set.',
+            '${best.label} is a healthy class, so the model is currently leaning toward a healthy leaf condition.',
         accentColor: Colors.green,
       );
     }
 
+    final confidence = (best.probability * 100).toStringAsFixed(1);
     return _DiagnosisSummary(
-      title: 'Most likely: ${best.label}',
-      message:
-          'This prediction has the highest confidence at ${(best.probability * 100).toStringAsFixed(1)}%. Review the top 5 results below before acting.',
+      title: l10n.diseaseDetectedWith(best.label),
+      message: l10n.topResultConfidence(confidence),
       accentColor: Colors.deepOrange,
     );
+  }
+
+  Future<void> _loadTreatmentAdvice() async {
+    final best = _bestPrediction;
+    final disease = _bestDiseasePrediction;
+    if (best == null || disease == null || _isHealthyLabel(best.label)) {
+      return;
+    }
+
+    final apiKey = dotenv.env['GROQ_API_KEY']?.trim() ?? '';
+    if (apiKey.isEmpty) {
+      setState(() {
+        _treatmentAdvice = _fallbackTreatmentAdvice(disease.label);
+      });
+      return;
+    }
+
+    setState(() {
+      _loadingTreatment = true;
+    });
+
+    try {
+      // Detect user's selected language
+      final locale = Localizations.localeOf(context);
+      const languageNames = <String, String>{
+        'en': 'English',
+        'hi': 'Hindi',
+        'gu': 'Gujarati',
+        'mr': 'Marathi',
+      };
+      final language = languageNames[locale.languageCode] ?? 'English';
+
+      final response = await http.post(
+        Uri.parse('https://api.groq.com/openai/v1/chat/completions'),
+        headers: {
+          'Authorization': 'Bearer $apiKey',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'model': 'qwen/qwen3-32b',
+          'temperature': 0.3,
+          'max_tokens': 280,
+          'messages': [
+            {
+              'role': 'system',
+              'content':
+                  'You are a crop disease treatment assistant. Provide practical treatment guidance in $language. Return only the final answer. Do not output reasoning, thinking, or <think> tags. Do not use markdown asterisks . Do not give  think part only answer is required within 50 words .',
+            },
+            {
+              'role': 'user',
+              'content':
+                  'Disease: ${disease.label}. Confidence: ${(disease.probability * 100).toStringAsFixed(1)}%. Give concise treatment guidance, 3-4 suitable chemicals or fungicides/pesticides when appropriate, and one short safety note.',
+            },
+          ],
+        }),
+      );
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception('Groq error ${response.statusCode}');
+      }
+
+      final payload = jsonDecode(response.body) as Map<String, dynamic>;
+      final choices = payload['choices'] as List<dynamic>?;
+      final firstChoice = choices != null && choices.isNotEmpty ? choices.first : null;
+      final message = firstChoice is Map<String, dynamic>
+          ? firstChoice['message'] as Map<String, dynamic>?
+          : null;
+      final content = message?['content'] as String?;
+      final cleaned = _sanitizeAiText(content);
+
+      if (!mounted) return;
+      setState(() {
+        _treatmentAdvice =
+            cleaned.isEmpty ? _fallbackTreatmentAdvice(disease.label) : cleaned;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _treatmentAdvice = _fallbackTreatmentAdvice(disease.label);
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loadingTreatment = false;
+        });
+      }
+    }
+  }
+
+  String _fallbackTreatmentAdvice(String disease) {
+    return 'Likely disease: $disease.\n'
+        'Common treatment options: copper oxychloride, mancozeb, carbendazim, or azoxystrobin depending on crop stage and local guidance.\n'
+        'Safety note: confirm crop-specific dosage on the product label and use protective gear while spraying.';
+  }
+
+  String _sanitizeAiText(String? text) {
+    if (text == null) return '';
+    var cleaned = text;
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think\b[^>]*>.*?</think>', caseSensitive: false, dotAll: true),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'</?think\b[^>]*>', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'</?thinking[^>]*>', caseSensitive: false),
+      '',
+    );
+    final filteredLines = cleaned
+        .split('\n')
+        .where(
+          (line) => !RegExp(
+            r'^\s*(thinking|reasoning|thought process|internal reasoning)\b',
+            caseSensitive: false,
+          ).hasMatch(line.trim()),
+        )
+        .toList();
+    cleaned = filteredLines.join('\n');
+    cleaned = cleaned.replaceAll('*', '');
+    cleaned = cleaned.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    return cleaned;
+  }
+
+  Future<void> _runHFInference(Uint8List imageBytes) async {
+    try {
+      final hfToken = dotenv.env['HF_TOKEN']?.trim() ?? '';
+      if (hfToken.isEmpty) {
+        throw Exception('Missing HF_TOKEN in .env file for Traditional Crops model.');
+      }
+
+      // Call Hugging Face inference API with binary image data
+      final response = await http.post(
+        Uri.parse(kHFModelUrl),
+        headers: {
+          'Authorization': 'Bearer $hfToken',
+          'Content-Type': 'image/jpeg',
+        },
+        body: imageBytes,
+      );
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'HF API error ${response.statusCode}: ${response.body}',
+        );
+      }
+
+      final payload = jsonDecode(response.body);
+
+      // Parse HF response - it's an array of classification results
+      List<Map<String, dynamic>> results = [];
+      if (payload is List) {
+        results = payload
+            .whereType<Map<String, dynamic>>()
+            .toList();
+      }
+
+      if (results.isEmpty) {
+        throw Exception('HF API returned no classification results.');
+      }
+
+      // Convert HF response to prediction entries
+      final entries = <_PredictionEntry>[];
+      for (final result in results) {
+        final label = result['label'] as String? ?? 'Unknown';
+        final score = result['score'];
+        final probability = (score is num) ? score.toDouble() : 0.5;
+
+        // Normalize label format (HF uses ___ for separators)
+        final normalizedLabel = label
+            .replaceAll('___', ' - ')
+            .replaceAll('_', ' ')
+            .replaceAll('  ', ' ')
+            .trim();
+
+        entries.add(
+          _PredictionEntry(
+            label: normalizedLabel,
+            probability: probability,
+          ),
+        );
+      }
+
+      entries.sort((a, b) => b.probability.compareTo(a.probability));
+
+      if (!mounted) return;
+      setState(() {
+        _predictions = entries.take(5).toList();
+        _insights = [];
+        _treatmentAdvice = null;
+      });
+      await _loadTreatmentAdvice();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Traditional Crops analysis failed: ${e.toString()}';
+      });
+    }
+  }
+
+  Future<void> _selectModel(String? modelId) async {
+    if (modelId == null) {
+      return;
+    }
+    final next = _modelOptions.firstWhere(
+      (option) => option.id == modelId,
+      orElse: () => _selectedModel ?? _modelOptions.first,
+    );
+    if (_selectedModel?.id == next.id) {
+      return;
+    }
+    setState(() {
+      _selectedModel = next;
+      _activeModel = null;
+      _predictions = [];
+      _insights = [];
+      _treatmentAdvice = null;
+      _usingHFModel = modelId == kTraditionalCropsModelId;
+    });
+    if (modelId != kTraditionalCropsModelId) {
+      _modelLoadTask = _loadModels(clearImageError: false);
+      await _modelLoadTask;
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
 
     return AppBackground(
       child: SingleChildScrollView(
@@ -327,8 +624,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             DelayedReveal(
-              child: const SectionHeader(
-                title: 'Crop Disease Detection',
+              child: SectionHeader(
+                title: AppLocalizations.of(context)!.cropDetection,
                 subtitle:
                     'Upload or capture a leaf image to analyze diseases.',
               ),
@@ -346,7 +643,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Image input',
+                      l10n.imageInput,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
@@ -363,6 +660,30 @@ class _DetectionScreenState extends State<DetectionScreen> {
                       ),
                     ),
                     const SizedBox(height: 16),
+                    if (_modelOptions.isNotEmpty) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: DropdownButtonFormField<String>(
+                          key: ValueKey(_selectedModel?.id),
+                          initialValue: _selectedModel?.id,
+                          decoration: const InputDecoration(
+                            labelText: 'Detection model',
+                          ),
+                          items: _modelOptions
+                              .map(
+                                (option) => DropdownMenuItem<String>(
+                                  value: option.id,
+                                  child: Text(option.displayName),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: _loadingModel || _predicting
+                              ? null
+                              : _selectModel,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                    ],
                     Wrap(
                       spacing: 12,
                       runSpacing: 12,
@@ -389,7 +710,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
                                 },
                           icon: const Icon(Icons.refresh_rounded),
                           label: Text(
-                            _studentModel == null ? 'Reload model' : 'Refresh model',
+                            _activeModel == null ? 'Reload model' : 'Refresh model',
                           ),
                         ),
                       ],
@@ -420,6 +741,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
 
   Widget _buildPreviewCard(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -430,7 +752,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Selected image',
+            l10n.selectedImage,
             style: Theme.of(
               context,
             ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
@@ -506,6 +828,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
 
   Widget _buildResultsCard(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -516,19 +839,19 @@ class _DetectionScreenState extends State<DetectionScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Top predictions',
+            l10n.topPredictions,
             style: Theme.of(
               context,
             ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 12),
-          if (_summary != null) ...[
-            _SummaryBanner(summary: _summary!),
+          if (_buildSummary(l10n) != null) ...[
+            _SummaryBanner(summary: _buildSummary(l10n)!),
             const SizedBox(height: 14),
           ],
           if (_predictions.isEmpty)
             Text(
-              'Upload a leaf photo to see probabilities.',
+              l10n.uploadLeafPhoto,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: scheme.onSurface.withValues(alpha: 0.7),
               ),
@@ -565,6 +888,29 @@ class _DetectionScreenState extends State<DetectionScreen> {
                     (insight) => _InsightChip(insight: insight),
                   )
                   .toList(),
+            ),
+          ],
+          if (_bestPrediction != null && _isHealthyLabel(_bestPrediction!.label)) ...[
+            const SizedBox(height: 14),
+            Text(
+              l10n.healthyResult,
+              style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              l10n.healthyClassMessage,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurface.withValues(alpha: 0.75),
+              ),
+            ),
+          ] else if (_bestDiseasePrediction != null) ...[
+            const SizedBox(height: 14),
+            _TreatmentCard(
+              loading: _loadingTreatment,
+              text: _treatmentAdvice,
+              onRefresh: _loadTreatmentAdvice,
             ),
           ],
         ],
@@ -766,4 +1112,88 @@ class _DiagnosisSummary {
   final String title;
   final String message;
   final Color accentColor;
+}
+
+class _ModelOption {
+  const _ModelOption({
+    required this.id,
+    required this.displayName,
+    required this.assetPath,
+    required this.labels,
+    required this.numClasses,
+  });
+
+  final String id;
+  final String displayName;
+  final String assetPath;
+  final List<String> labels;
+  final int numClasses;
+
+  factory _ModelOption.fromJson(Map<String, dynamic> json) {
+    return _ModelOption(
+      id: (json['id'] ?? '').toString(),
+      displayName: (json['display_name'] ?? '').toString(),
+      assetPath: (json['asset_path'] ?? '').toString(),
+      labels: (json['labels'] as List<dynamic>? ?? const [])
+          .map((item) => item.toString())
+          .toList(),
+      numClasses: (json['num_classes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class _TreatmentCard extends StatelessWidget {
+  const _TreatmentCard({
+    required this.loading,
+    required this.text,
+    required this.onRefresh,
+  });
+
+  final bool loading;
+  final String? text;
+  final VoidCallback onRefresh;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                l10n.treatmentGuidance,
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              IconButton(
+                onPressed: loading ? null : onRefresh,
+                icon: const Icon(Icons.refresh_rounded),
+                iconSize: 20,
+                tooltip: 'Refresh treatment advice',
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (loading)
+            const Center(child: CircularProgressIndicator())
+          else
+            Text(
+              text ?? l10n.treatmentAdviceNotAvailable,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+        ],
+      ),
+    );
+  }
 }

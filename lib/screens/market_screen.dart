@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../l10n/app_localizations.dart';
 import '../services/market_data_service.dart';
+import '../utils/home_animations.dart';
 import '../widgets/app_background.dart';
 import '../widgets/delayed_reveal.dart';
 import '../widgets/section_header.dart';
@@ -18,12 +20,16 @@ class _MarketScreenState extends State<MarketScreen> {
   List<String> _commodityCatalog = const [];
   List<MarketPriceRecord> _records = const [];
   List<MarketPriceRecord> _watchlistRecords = const [];
+  List<DateTime> _availableDates = const [];
   MarketPreferences _preferences = MarketPreferences.defaults();
+  bool _commoditySelectionEnabled = false;
   bool _loading = true;
   bool _saving = false;
   bool _loadingCommodities = false;
+  bool _hasFetchedRecords = false;
   String? _error;
   String? _commodityError;
+  String? _availabilityNote;
 
   @override
   void initState() {
@@ -40,27 +46,20 @@ class _MarketScreenState extends State<MarketScreen> {
     try {
       final saved = await MarketDataService.loadPreferences();
       final states = await MarketDataService.fetchStates();
-      final selectedState = states.contains(saved.state)
-          ? saved.state
-          : (states.isEmpty ? saved.state : states.first);
+      final selectedState = states.contains(saved.state) ? saved.state : '';
       final districts = await MarketDataService.fetchDistricts(selectedState);
       final selectedDistrict = districts.contains(saved.district)
           ? saved.district
-          : (districts.isEmpty ? saved.district : districts.first);
+          : '';
       final preferences = saved.copyWith(
         state: selectedState,
         district: selectedDistrict,
       );
-      final records = await MarketDataService.fetchPrices(preferences);
       final selectedCommodities = preferences.selectedCommodities.isEmpty
           ? kDefaultCommodityWatchlist
           : preferences.selectedCommodities;
       final normalized = preferences.copyWith(
         selectedCommodities: selectedCommodities,
-      );
-      final watchlistRecords = MarketDataService.filterByCommodities(
-        records,
-        normalized.selectedCommodities,
       );
 
       await MarketDataService.savePreferences(normalized);
@@ -72,9 +71,13 @@ class _MarketScreenState extends State<MarketScreen> {
       setState(() {
         _states = states;
         _districts = districts;
-        _records = records;
-        _watchlistRecords = watchlistRecords;
+        _records = const [];
+        _watchlistRecords = const [];
         _preferences = normalized;
+        _commoditySelectionEnabled = normalized.commoditiesCustomized;
+        _availableDates = const [];
+        _availabilityNote = null;
+        _hasFetchedRecords = false;
       });
     } catch (error) {
       if (!mounted) {
@@ -123,6 +126,15 @@ class _MarketScreenState extends State<MarketScreen> {
   }
 
   Future<void> _refreshRecords() async {
+    if (_preferences.state.isEmpty || _preferences.district.isEmpty) {
+      setState(() {
+        _loading = false;
+        _error = AppLocalizations.of(context)!.selectStateAndDistrict;
+        _hasFetchedRecords = false;
+      });
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
@@ -134,6 +146,12 @@ class _MarketScreenState extends State<MarketScreen> {
         records,
         _preferences.selectedCommodities,
       );
+      final availability = records.isEmpty
+          ? await MarketDataService.fetchAvailability(
+              state: _preferences.state,
+              district: _preferences.district,
+            )
+          : null;
 
       if (!mounted) {
         return;
@@ -142,6 +160,15 @@ class _MarketScreenState extends State<MarketScreen> {
       setState(() {
         _records = records;
         _watchlistRecords = watchlistRecords;
+        _availableDates = availability?.districtDates ?? const [];
+        _hasFetchedRecords = true;
+        _availabilityNote = availability == null
+            ? null
+            : availability.districtDates.isNotEmpty
+                ? 'No records for ${MarketDataService.formatArrivalDate(_preferences.date)}. Latest dates for ${_preferences.district}: ${availability.districtDates.take(5).map(MarketDataService.formatArrivalDate).join(', ')}.'
+                : availability.stateDates.isNotEmpty
+                    ? 'No records found for ${_preferences.district} in this dataset. Latest dates seen in ${_preferences.state}: ${availability.stateDates.take(5).map(MarketDataService.formatArrivalDate).join(', ')}.'
+                    : 'No records were returned for this state from the current dataset.';
       });
     } catch (error) {
       if (!mounted) {
@@ -166,8 +193,13 @@ class _MarketScreenState extends State<MarketScreen> {
     }
     setState(() {
       _preferences = next;
+      _records = const [];
+      _watchlistRecords = const [];
+      _availableDates = const [];
+      _availabilityNote = null;
+      _error = null;
+      _hasFetchedRecords = false;
     });
-    await _refreshRecords();
   }
 
   Future<void> _updateState(String? value) async {
@@ -179,12 +211,9 @@ class _MarketScreenState extends State<MarketScreen> {
     });
     try {
       final districts = await MarketDataService.fetchDistricts(value);
-      final nextDistrict = districts.contains(_preferences.district)
-          ? _preferences.district
-          : (districts.isEmpty ? '' : districts.first);
       final next = _preferences.copyWith(
         state: value,
-        district: nextDistrict,
+        district: '',
       );
       if (!mounted) {
         return;
@@ -225,6 +254,7 @@ class _MarketScreenState extends State<MarketScreen> {
   }
 
   Future<void> _openCommodityDialog() async {
+    final l10n = AppLocalizations.of(context)!;
     if (_commodityCatalog.isEmpty) {
       await _fetchCommodityCatalog();
       if (_commodityCatalog.isEmpty) {
@@ -251,7 +281,7 @@ class _MarketScreenState extends State<MarketScreen> {
                 )
                 .toList();
             return AlertDialog(
-              title: const Text('Choose commodities'),
+              title: Text(l10n.chooseCommodities),
               content: SizedBox(
                 width: double.maxFinite,
                 height: 420,
@@ -259,9 +289,9 @@ class _MarketScreenState extends State<MarketScreen> {
                   children: [
                     TextField(
                       controller: searchController,
-                      decoration: const InputDecoration(
-                        hintText: 'Search commodity',
-                        prefixIcon: Icon(Icons.search_rounded),
+                      decoration: InputDecoration(
+                        hintText: l10n.searchCommodity,
+                        prefixIcon: const Icon(Icons.search_rounded),
                       ),
                       onChanged: (value) {
                         setDialogState(() {
@@ -272,7 +302,7 @@ class _MarketScreenState extends State<MarketScreen> {
                     const SizedBox(height: 12),
                     Expanded(
                       child: filtered.isEmpty
-                          ? const Center(child: Text('No commodities found.'))
+                          ? Center(child: Text(l10n.noCommoditiesFound))
                           : ListView.builder(
                               itemCount: filtered.length,
                               itemBuilder: (context, index) {
@@ -301,7 +331,7 @@ class _MarketScreenState extends State<MarketScreen> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Cancel'),
+                  child: Text(l10n.cancel),
                 ),
                 TextButton(
                   onPressed: () {
@@ -310,12 +340,12 @@ class _MarketScreenState extends State<MarketScreen> {
                       ..addAll(kDefaultCommodityWatchlist);
                     Navigator.of(context).pop(selected.toList()..sort());
                   },
-                  child: const Text('Reset Default'),
+                  child: Text(l10n.resetDefault),
                 ),
                 FilledButton(
                   onPressed: () =>
                       Navigator.of(context).pop(selected.toList()..sort()),
-                  child: const Text('Save'),
+                  child: Text(l10n.save),
                 ),
               ],
             );
@@ -332,12 +362,18 @@ class _MarketScreenState extends State<MarketScreen> {
       _preferences.copyWith(
         selectedCommodities:
             result.isEmpty ? kDefaultCommodityWatchlist : result,
+        commoditiesCustomized: true,
       ),
     );
+    
+    setState(() {
+      _commoditySelectionEnabled = true;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
     final topWatchlist = MarketDataService.selectTopCommodities(
       _watchlistRecords.isEmpty ? _records : _watchlistRecords,
       _preferences.selectedCommodities,
@@ -349,10 +385,10 @@ class _MarketScreenState extends State<MarketScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 24, 20, 32),
           children: [
-            const SectionHeader(
-              title: 'Market Prices',
+            SectionHeader(
+              title: AppLocalizations.of(context)!.marketPrices,
               subtitle:
-                  'Saved mandi watchlist with retry-safe live prices from Palghar by default.',
+                  '',
             ),
             const SizedBox(height: 20),
             DelayedReveal(
@@ -364,17 +400,20 @@ class _MarketScreenState extends State<MarketScreen> {
                 onStateChanged: _updateState,
                 onDistrictChanged: _updateDistrict,
                 onPickDate: _updateDate,
+                onFetch: _refreshRecords,
                 dateLabel:
                     MarketDataService.formatArrivalDate(_preferences.date),
+                l10n: l10n,
               ),
             ),
             const SizedBox(height: 18),
             DelayedReveal(
               delay: const Duration(milliseconds: 120),
               child: _Panel(
-                title: 'Regular commodity watchlist',
-                subtitle:
-                    'Pick any number of commodities. Home shows the first 5 with live prices.',
+                title: l10n.regularCommodityWatchlist,
+                subtitle: _commoditySelectionEnabled
+                    ? l10n.customizingCommodities
+                    : l10n.usingDefaultCommodities,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -382,31 +421,47 @@ class _MarketScreenState extends State<MarketScreen> {
                       spacing: 10,
                       runSpacing: 10,
                       children: [
-                        FilledButton.icon(
-                          onPressed:
-                              _loadingCommodities ? null : _fetchCommodityCatalog,
-                          icon: _loadingCommodities
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.download_rounded),
-                          label: Text(
-                            _commodityCatalog.isEmpty
-                                ? 'Fetch commodities'
-                                : 'Refresh commodities',
+                        if (!_commoditySelectionEnabled)
+                          FilledButton.icon(
+                            onPressed: _loadingCommodities
+                                ? null
+                                : () async {
+                                    if (_commodityCatalog.isEmpty) {
+                                      await _fetchCommodityCatalog();
+                                    }
+                                    if (mounted) {
+                                      setState(() {
+                                        _commoditySelectionEnabled = true;
+                                      });
+                                    }
+                                  },
+                            icon: const Icon(Icons.edit_rounded),
+                            label: Text(l10n.customizeCommodities),
+                          )
+                        else
+                          OutlinedButton.icon(
+                            onPressed: _commodityCatalog.isEmpty || _loadingCommodities
+                                ? null
+                                : _openCommodityDialog,
+                            icon: const Icon(Icons.tune_rounded),
+                            label: Text(l10n.editSelection),
                           ),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _commodityCatalog.isEmpty || _loadingCommodities
-                              ? null
-                              : _openCommodityDialog,
-                          icon: const Icon(Icons.tune_rounded),
-                          label: const Text('Choose commodities'),
-                        ),
+                        if (_commoditySelectionEnabled)
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              await _saveAndRefresh(
+                                _preferences.copyWith(
+                                  selectedCommodities: kDefaultCommodityWatchlist.take(3).toList(),
+                                  commoditiesCustomized: false,
+                                ),
+                              );
+                              setState(() {
+                                _commoditySelectionEnabled = false;
+                              });
+                            },
+                            icon: const Icon(Icons.redo_rounded),
+                            label: Text(l10n.resetToDefault),
+                          ),
                       ],
                     ),
                     if (_commodityError != null) ...[
@@ -421,8 +476,8 @@ class _MarketScreenState extends State<MarketScreen> {
                     const SizedBox(height: 12),
                     Text(
                       _commodityCatalog.isEmpty
-                          ? 'The commodity list loads only when you tap the fetch button.'
-                          : '${_commodityCatalog.length} commodities loaded.',
+                          ? l10n.commodityListLoadsOnFetch
+                          : l10n.commoditiesLoaded(_commodityCatalog.length),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                     const SizedBox(height: 12),
@@ -433,17 +488,20 @@ class _MarketScreenState extends State<MarketScreen> {
                           .map(
                             (commodity) => Chip(
                               label: Text(commodity),
-                              onDeleted: () {
-                                final next = [..._preferences.selectedCommodities]
-                                  ..remove(commodity);
-                                _saveAndRefresh(
-                                  _preferences.copyWith(
-                                    selectedCommodities: next.isEmpty
-                                        ? kDefaultCommodityWatchlist
-                                        : next,
-                                  ),
-                                );
-                              },
+                              onDeleted: _commoditySelectionEnabled
+                                  ? () {
+                                      final next = [..._preferences.selectedCommodities]
+                                        ..remove(commodity);
+                                      _saveAndRefresh(
+                                        _preferences.copyWith(
+                                          selectedCommodities: next.isEmpty
+                                              ? kDefaultCommodityWatchlist
+                                              : next,
+                                          commoditiesCustomized: true,
+                                        ),
+                                      );
+                                    }
+                                  : null,
                             ),
                           )
                           .toList(),
@@ -456,16 +514,42 @@ class _MarketScreenState extends State<MarketScreen> {
             DelayedReveal(
               delay: const Duration(milliseconds: 220),
               child: _Panel(
-                title: 'Watchlist prices',
+                title: l10n.watchlistPrices,
                 subtitle:
                     '${_preferences.state} · ${_preferences.district} · ${MarketDataService.formatArrivalDate(_preferences.date)}',
                 child: _error != null
-                    ? _ErrorState(message: _error!, onRetry: _loadMarketData)
+                    ? _ErrorState(message: _error!, onRetry: _refreshRecords)
                     : _loading
-                        ? const Center(child: CircularProgressIndicator())
+                        ? Column(
+                            children: List.generate(
+                              3,
+                              (index) => Padding(
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: ShimmerLoader(
+                                  width: double.infinity,
+                                  height: 80,
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                            ),
+                          )
+                        : !_hasFetchedRecords
+                            ? Text(l10n.noPricesFetchedYet)
                         : topWatchlist.isEmpty
-                            ? const Text(
-                                'No watchlist price records found for the selected date.',
+                            ? _NoMarketData(
+                                message: _availabilityNote ??
+                                    l10n.noWatchlistRecords,
+                                availableDates: _availableDates,
+                                onUseLatest: _availableDates.isEmpty
+                                    ? null
+                                    : () async {
+                                        await _saveAndRefresh(
+                                          _preferences.copyWith(
+                                            date: _availableDates.first,
+                                          ),
+                                        );
+                                        await _refreshRecords();
+                                      },
                               )
                             : Column(
                                 children: topWatchlist
@@ -483,19 +567,33 @@ class _MarketScreenState extends State<MarketScreen> {
             DelayedReveal(
               delay: const Duration(milliseconds: 320),
               child: _Panel(
-                title: 'Fetched results',
+                title: l10n.fetchedResults,
                 subtitle:
-                    'The app retries after failure and resets the connection before trying again.',
+                    l10n.allMarketRowsReturned,
                 child: _error != null
-                    ? _ErrorState(message: _error!, onRetry: _loadMarketData)
+                    ? _ErrorState(message: _error!, onRetry: _refreshRecords)
                     : _loading
                         ? const Center(child: CircularProgressIndicator())
+                        : !_hasFetchedRecords
+                            ? Text(l10n.fetchedMandiRows)
                         : _records.isEmpty
-                            ? const Text('No market data available.')
+                            ? _NoMarketData(
+                                message: _availabilityNote ??
+                                    l10n.noMarketDataAvailable,
+                                availableDates: _availableDates,
+                                onUseLatest: _availableDates.isEmpty
+                                    ? null
+                                    : () async {
+                                        await _saveAndRefresh(
+                                          _preferences.copyWith(
+                                            date: _availableDates.first,
+                                          ),
+                                        );
+                                        await _refreshRecords();
+                                      },
+                              )
                             : Column(
-                                children: (_watchlistRecords.isEmpty
-                                        ? _records
-                                        : _watchlistRecords)
+                                children: _records
                                     .map(
                                       (record) => Padding(
                                         padding:
@@ -523,21 +621,31 @@ class _FilterCard extends StatelessWidget {
     required this.onStateChanged,
     required this.onDistrictChanged,
     required this.onPickDate,
+    required this.onFetch,
     required this.dateLabel,
+    required this.l10n,
   });
 
   final List<String> stateItems;
   final List<String> districtItems;
   final MarketPreferences preferences;
   final bool loading;
-  final ValueChanged<String?> onStateChanged;
-  final ValueChanged<String?> onDistrictChanged;
+  final Future<void> Function(String value) onStateChanged;
+  final Future<void> Function(String value) onDistrictChanged;
   final VoidCallback onPickDate;
+  final VoidCallback onFetch;
   final String dateLabel;
+  final AppLocalizations l10n;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final selectedState = stateItems.contains(preferences.state)
+        ? preferences.state
+        : null;
+    final selectedDistrict = districtItems.contains(preferences.district)
+        ? preferences.district
+        : null;
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
@@ -548,38 +656,54 @@ class _FilterCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Search mandi prices',
+            l10n.searchMandiPrices,
             style: Theme.of(context).textTheme.titleMedium?.copyWith(
               fontWeight: FontWeight.w700,
             ),
           ),
           const SizedBox(height: 8),
           Text(
-            'Default state and district are Maharashtra and Palghar, and your last choice is saved.',
+            l10n.onlyStatesAndDistricts,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
               color: scheme.onSurface.withValues(alpha: 0.7),
             ),
           ),
           const SizedBox(height: 16),
-          DropdownButtonFormField<String>(
-            initialValue:
-                stateItems.contains(preferences.state) ? preferences.state : null,
-            decoration: const InputDecoration(labelText: 'State'),
-            items: stateItems
-                .map((item) => DropdownMenuItem(value: item, child: Text(item)))
-                .toList(),
-            onChanged: loading ? null : onStateChanged,
+          _SelectorField(
+            label: l10n.stateLabel,
+            value: selectedState,
+            hintText: " ",
+            enabled: !loading && stateItems.isNotEmpty,
+            onTap: () async {
+              final selected = await _showOptionPicker(
+                context: context,
+                title: '',
+                items: stateItems,
+                selectedValue: selectedState,
+              );
+              if (selected != null) {
+                await onStateChanged(selected);
+              }
+            },
           ),
           const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
-            initialValue: districtItems.contains(preferences.district)
-                ? preferences.district
-                : null,
-            decoration: const InputDecoration(labelText: 'District'),
-            items: districtItems
-                .map((item) => DropdownMenuItem(value: item, child: Text(item)))
-                .toList(),
-            onChanged: loading ? null : onDistrictChanged,
+          _SelectorField(
+            label: l10n.districtLabel,
+            value: selectedDistrict,
+            hintText: " ",
+            enabled:
+                !loading && preferences.state.isNotEmpty && districtItems.isNotEmpty,
+            onTap: () async {
+              final selected = await _showOptionPicker(
+                context: context,
+                title: '',
+                items: districtItems,
+                selectedValue: selectedDistrict,
+              );
+              if (selected != null) {
+                await onDistrictChanged(selected);
+              }
+            },
           ),
           const SizedBox(height: 12),
           OutlinedButton.icon(
@@ -587,7 +711,147 @@ class _FilterCard extends StatelessWidget {
             icon: const Icon(Icons.calendar_today_outlined, size: 18),
             label: Text('Date: $dateLabel'),
           ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed:
+                loading || preferences.state.isEmpty || preferences.district.isEmpty
+                    ? null
+                    : onFetch,
+            icon: const Icon(Icons.search_rounded),
+            label: Text(l10n.fetchPrices),
+          ),
         ],
+      ),
+    );
+  }
+
+  Future<String?> _showOptionPicker({
+    required BuildContext context,
+    required String title,
+    required List<String> items,
+    required String? selectedValue,
+  }) {
+    return showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        final bottomInset = MediaQuery.of(sheetContext).viewInsets.bottom;
+        return SafeArea(
+          child: FractionallySizedBox(
+            heightFactor: 0.72,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: bottomInset),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+                    child: Text(
+                      title,
+                      style: Theme.of(sheetContext).textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      itemCount: items.length,
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final item = items[index];
+                        final isSelected = item == selectedValue;
+                        return ListTile(
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 2,
+                          ),
+                          title: Text(item),
+                          trailing: isSelected
+                              ? Icon(
+                                  Icons.check_circle_rounded,
+                                  color:
+                                      Theme.of(context).colorScheme.primary,
+                                )
+                              : null,
+                          onTap: () => Navigator.of(context).pop(item),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _SelectorField extends StatelessWidget {
+  const _SelectorField({
+    required this.label,
+    required this.hintText,
+    required this.enabled,
+    required this.onTap,
+    this.value,
+  });
+
+  final String label;
+  final String hintText;
+  final String? value;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final decoration = theme.inputDecorationTheme;
+    final border = decoration.enabledBorder ??
+        OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: BorderSide.none,
+        );
+    final fillColor = enabled
+        ? (decoration.fillColor ?? Colors.white)
+        : scheme.onSurface.withValues(alpha: 0.05);
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: BorderRadius.circular(16),
+        child: InputDecorator(
+          isEmpty: value == null || value!.isEmpty,
+          decoration: InputDecoration(
+            labelText: label,
+            filled: true,
+            fillColor: fillColor,
+            enabled: enabled,
+            border: border,
+            enabledBorder: border,
+            focusedBorder: decoration.focusedBorder,
+            disabledBorder: border,
+            suffixIcon: Icon(
+              Icons.keyboard_arrow_down_rounded,
+              color: enabled
+                  ? scheme.onSurface.withValues(alpha: 0.7)
+                  : scheme.onSurface.withValues(alpha: 0.35),
+            ),
+          ),
+          child: Text(
+            value?.isNotEmpty == true ? value! : hintText,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: value?.isNotEmpty == true
+                  ? scheme.onSurface
+                  : scheme.onSurface.withValues(alpha: enabled ? 0.6 : 0.4),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -650,6 +914,10 @@ class _HighlightTile extends StatelessWidget {
       decoration: BoxDecoration(
         color: scheme.primary.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: scheme.primary.withValues(alpha: 0.2),
+          width: 1,
+        ),
       ),
       child: Row(
         children: [
@@ -675,12 +943,9 @@ class _HighlightTile extends StatelessWidget {
               ],
             ),
           ),
-          Text(
-            '₹${record.modalPrice.toStringAsFixed(0)}',
-            style: Theme.of(context).textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: scheme.primary,
-            ),
+          AnimatedPriceTrend(
+            price: record.modalPrice,
+            previousPrice: record.minPrice < record.modalPrice ? record.minPrice : null,
           ),
         ],
       ),
@@ -800,6 +1065,49 @@ class _ErrorState extends StatelessWidget {
           icon: const Icon(Icons.refresh_rounded),
           label: const Text('Reset connection and retry'),
         ),
+      ],
+    );
+  }
+}
+
+class _NoMarketData extends StatelessWidget {
+  const _NoMarketData({
+    required this.message,
+    required this.availableDates,
+    required this.onUseLatest,
+  });
+
+  final String message;
+  final List<DateTime> availableDates;
+  final VoidCallback? onUseLatest;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(message),
+        if (availableDates.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: availableDates
+                .take(5)
+                .map(
+                  (date) => Chip(
+                    label: Text(MarketDataService.formatArrivalDate(date)),
+                  ),
+                )
+                .toList(),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: onUseLatest,
+            icon: const Icon(Icons.event_available_rounded),
+            label: const Text('Use latest available date'),
+          ),
+        ],
       ],
     );
   }

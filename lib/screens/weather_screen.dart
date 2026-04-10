@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 
+import '../l10n/app_localizations.dart';
+import '../utils/weather_illustrations.dart';
 import '../widgets/app_background.dart';
 import '../widgets/section_header.dart';
 
@@ -115,6 +117,8 @@ class _WeatherScreenState extends State<WeatherScreen> {
           'temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,weather_code',
       'daily':
           'temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,weather_code',
+      'hourly':
+          'temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,soil_moisture_0_to_1cm,soil_moisture_1_to_3cm,soil_moisture_3_to_9cm',
     });
 
     final response = await http.get(uri);
@@ -140,7 +144,17 @@ class _WeatherScreenState extends State<WeatherScreen> {
     });
 
     try {
+      final l10n = AppLocalizations.of(context)!;
+      final locale = Localizations.localeOf(context).languageCode;
+      final languageNames = {
+        'en': 'English',
+        'hi': 'Hindi',
+        'gu': 'Gujarati',
+        'mr': 'Marathi',
+      };
+      final language = languageNames[locale] ?? 'English';
       final prompt = _buildWeatherPrompt(bundle);
+      
       final response = await http.post(
         Uri.parse('https://api.groq.com/openai/v1/chat/completions'),
         headers: {
@@ -155,7 +169,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
             {
               'role': 'system',
               'content':
-                  'You are an agronomy weather analyst. Give practical crop guidance. Return plain text only. Do not use markdown asterisks.',
+                  'You are an agronomy weather analyst. Give practical crop guidance in $language. Return plain text only. Do not use markdown asterisks. Do not reply with thinking message give direct response',
             },
             {'role': 'user', 'content': prompt},
           ],
@@ -202,6 +216,20 @@ class _WeatherScreenState extends State<WeatherScreen> {
       0,
       (sum, entry) => sum + entry.precipitationSum,
     );
+    
+    // Hourly soil moisture statistics (from multiple soil layers)
+    final hourlyMoistureMeanUpcoming = bundle.hourlyMoisture.take(
+      (bundle.hourlyMoisture.length / 2).ceil()
+    ).fold<double>(0, (sum, val) => sum + val) / 
+    (bundle.hourlyMoisture.isEmpty ? 1 : (bundle.hourlyMoisture.length / 2).ceil());
+    
+    final hourlyMoistureMin = bundle.hourlyMoisture.isEmpty 
+      ? 0 
+      : bundle.hourlyMoisture.reduce((a, b) => a < b ? a : b);
+    
+    final hourlyMoistureMax = bundle.hourlyMoisture.isEmpty 
+      ? 0 
+      : bundle.hourlyMoisture.reduce((a, b) => a > b ? a : b);
 
     return '''
 Location: ${bundle.location.displayName}
@@ -221,10 +249,14 @@ Next 16-day forecast:
 - Average temperature: ${forecastAvg.toStringAsFixed(1)}${bundle.units.temperature}
 - Total precipitation: ${forecastRain.toStringAsFixed(1)} ${bundle.units.precipitation}
 
+Hourly Soil Moisture Data (0-9cm layers averaged):
+- Current average: ${hourlyMoistureMeanUpcoming.toStringAsFixed(2)} %
+- Range: ${hourlyMoistureMin.toStringAsFixed(2)} - ${hourlyMoistureMax.toStringAsFixed(2)} %
+
 Give:
-1. Three crops suited to this weather window.
-2. Three risks farmers should watch.
-3. Three practical actions for irrigation, spraying, or sowing.
+1. Three crops suited to this weather and soil moisture window.
+2. Three risks farmers should watch (including irrigation concerns based on soil moisture percentages).
+3. Three practical actions for irrigation scheduling, spraying timing, or sowing based on current soil conditions.
 
 Keep it concise and plain text. Avoid markdown and asterisks.
 ''';
@@ -259,6 +291,7 @@ Keep it concise and plain text. Avoid markdown and asterisks.
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
 
     return AppBackground(
       child: SingleChildScrollView(
@@ -266,10 +299,9 @@ Keep it concise and plain text. Avoid markdown and asterisks.
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const SectionHeader(
-              title: 'Weather Intelligence',
-              subtitle:
-                  'Open-Meteo location lookup, recent history, forecast charts, and crop guidance.',
+            SectionHeader(
+              title: l10n.weather,
+              subtitle: l10n.weatherSubtitle,
             ),
             const SizedBox(height: 18),
             Container(
@@ -282,7 +314,7 @@ Keep it concise and plain text. Avoid markdown and asterisks.
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Find a place',
+                    l10n.findAPlace,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
@@ -295,8 +327,8 @@ Keep it concise and plain text. Avoid markdown and asterisks.
                           controller: _locationController,
                           textInputAction: TextInputAction.search,
                           onSubmitted: (value) => _loadWeather(value),
-                          decoration: const InputDecoration(
-                            hintText: 'Search city or district',
+                          decoration: InputDecoration(
+                            hintText: l10n.searchCityOrDistrict,
                           ),
                         ),
                       ),
@@ -304,6 +336,12 @@ Keep it concise and plain text. Avoid markdown and asterisks.
                       IconButton.filled(
                         onPressed: _loading ? null : () => _loadWeather(),
                         icon: const Icon(Icons.search_rounded),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.outlined(
+                        onPressed: _loading ? null : () => _loadWeather(),
+                        icon: const Icon(Icons.refresh_rounded),
+                        tooltip: l10n.refreshWeather,
                       ),
                     ],
                   ),
@@ -328,8 +366,8 @@ Keep it concise and plain text. Avoid markdown and asterisks.
               _ForecastSummaryCard(bundle: _bundle!),
               const SizedBox(height: 18),
               _ChartCard(
-                title: 'Recent temperature',
-                subtitle: 'Last 7 days average temperature',
+                title: l10n.recentTemperature,
+                subtitle: l10n.last7DaysAvgTemp,
                 child: _TemperatureChart(
                   entries: _bundle!.history.takeLast(7),
                   unit: _bundle!.units.temperature,
@@ -337,8 +375,8 @@ Keep it concise and plain text. Avoid markdown and asterisks.
               ),
               const SizedBox(height: 18),
               _ChartCard(
-                title: 'Upcoming temperature',
-                subtitle: 'Next 7 days average temperature',
+                title: l10n.upcomingTemperature,
+                subtitle: l10n.next7DaysAvgTemp,
                 child: _TemperatureChart(
                   entries: _bundle!.forecast.take(7).toList(),
                   unit: _bundle!.units.temperature,
@@ -346,17 +384,8 @@ Keep it concise and plain text. Avoid markdown and asterisks.
               ),
               const SizedBox(height: 18),
               _ChartCard(
-                title: 'Rain trend',
-                subtitle: 'Next 7 days rainfall for mobile view',
-                child: _RainChart(
-                  entries: _bundle!.forecast.take(7).toList(),
-                  unit: _bundle!.units.precipitation,
-                ),
-              ),
-              const SizedBox(height: 18),
-              _ChartCard(
-                title: 'Wind trend',
-                subtitle: 'Next 7 days wind speed outlook',
+                title: l10n.windTrend,
+                subtitle: l10n.next7DaysWindOutlook,
                 child: _WindChart(
                   entries: _bundle!.forecast.take(7).toList(),
                   unit: _bundle!.units.windSpeed,
@@ -364,15 +393,15 @@ Keep it concise and plain text. Avoid markdown and asterisks.
               ),
               const SizedBox(height: 18),
               _DailyStripCard(
-                title: 'Recent field history',
-                subtitle: 'The last 7 days from Open-Meteo',
+                title: l10n.recentFieldHistory,
+                subtitle: l10n.last7DaysOpenMeteo,
                 entries: _bundle!.history.takeLast(7),
                 units: _bundle!.units,
               ),
               const SizedBox(height: 18),
               _DailyStripCard(
-                title: 'Upcoming forecast',
-                subtitle: 'Next 7 days from Open-Meteo',
+                title: l10n.upcomingForecast,
+                subtitle: l10n.next7DaysOpenMeteo,
                 entries: _bundle!.forecast.take(7).toList(),
                 units: _bundle!.units,
               ),
@@ -380,6 +409,9 @@ Keep it concise and plain text. Avoid markdown and asterisks.
               _AdviceCard(
                 loading: _loadingAdvice,
                 text: _cropAdvice,
+                onRefresh: _loading || _bundle == null
+                    ? null
+                    : () => _loadCropAdvice(_bundle!),
               ),
             ],
           ],
@@ -424,7 +456,7 @@ class _ErrorCard extends StatelessWidget {
           ElevatedButton.icon(
             onPressed: onRetry,
             icon: const Icon(Icons.refresh_rounded),
-            label: const Text('Try again'),
+            label: Text(AppLocalizations.of(context)!.tryAgain),
           ),
         ],
       ),
@@ -479,6 +511,11 @@ class _CurrentConditionsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final weatherIcon = getWeatherIcon(bundle.current.weatherCode);
+    final weatherColor = getWeatherColor(bundle.current.weatherCode);
+    final weatherDesc = getWeatherDescription(bundle.current.weatherCode);
+    
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
@@ -488,45 +525,70 @@ class _CurrentConditionsCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Current conditions',
-            style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
+          Row(
+            children: [
+              Icon(weatherIcon, color: weatherColor, size: 28),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      l10n.currentWeather,
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    Text(
+                      weatherDesc,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurface.withValues(alpha: 0.6),
+                          ),
+                    ),
+                  ],
                 ),
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           Wrap(
             spacing: 12,
             runSpacing: 12,
             children: [
               _MetricTile(
-                label: 'Temperature',
+                label: l10n.temperatureLabel,
                 value:
                     '${bundle.current.temperature.toStringAsFixed(1)}${bundle.units.temperature}',
+                icon: Icons.thermostat_rounded,
+                color: Colors.orange,
               ),
               _MetricTile(
-                label: 'Feels like',
+                label: l10n.feelsLike,
                 value:
                     '${bundle.current.apparentTemperature.toStringAsFixed(1)}${bundle.units.temperature}',
+                icon: Icons.air_rounded,
+                color: Colors.amber,
               ),
               _MetricTile(
-                label: 'Humidity',
+                label: l10n.humidityLabel,
                 value:
                     '${bundle.current.humidity.toStringAsFixed(0)}${bundle.units.humidity}',
+                icon: Icons.water_drop_rounded,
+                color: Colors.blue,
               ),
               _MetricTile(
-                label: 'Wind',
+                label: l10n.windLabel,
                 value:
                     '${bundle.current.windSpeed.toStringAsFixed(0)} ${bundle.units.windSpeed}',
+                icon: Icons.cloud_queue_rounded,
+                color: Colors.cyan,
               ),
               _MetricTile(
-                label: 'Rain now',
+                label: l10n.rainNow,
                 value:
                     '${bundle.current.precipitation.toStringAsFixed(1)} ${bundle.units.precipitation}',
-              ),
-              _MetricTile(
-                label: 'Code',
-                value: bundle.current.weatherCode.toString(),
+                icon: Icons.water_rounded,
+                color: Colors.blue[400],
               ),
             ],
           ),
@@ -556,6 +618,7 @@ class _ForecastSummaryCard extends StatelessWidget {
       (sum, entry) => sum + entry.precipitationSum,
     );
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
 
     return Container(
       padding: const EdgeInsets.all(18),
@@ -567,7 +630,7 @@ class _ForecastSummaryCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Field planning summary',
+            l10n.upcomingForecast,
             style: Theme.of(context).textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w600,
                 ),
@@ -578,21 +641,21 @@ class _ForecastSummaryCard extends StatelessWidget {
             runSpacing: 12,
             children: [
               _MetricTile(
-                label: 'History avg temp',
+                label: l10n.historyAvgTemp,
                 value: '${historyAvg.toStringAsFixed(1)}${bundle.units.temperature}',
               ),
               _MetricTile(
-                label: 'History rain',
+                label: l10n.historyRain,
                 value:
                     '${historyRain.toStringAsFixed(1)} ${bundle.units.precipitation}',
               ),
               _MetricTile(
-                label: 'Forecast avg temp',
+                label: l10n.forecastAvgTemp,
                 value:
                     '${forecastAvg.toStringAsFixed(1)}${bundle.units.temperature}',
               ),
               _MetricTile(
-                label: 'Forecast rain',
+                label: l10n.forecastRain,
                 value:
                     '${forecastRain.toStringAsFixed(1)} ${bundle.units.precipitation}',
               ),
@@ -789,6 +852,74 @@ class _RainChart extends StatelessWidget {
   }
 }
 
+class _SoilMoistureChart extends StatelessWidget {
+  const _SoilMoistureChart({required this.entries, required this.unit});
+
+  final List<_DailyWeather> entries;
+  final String unit;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return BarChart(
+      BarChartData(
+        alignment: BarChartAlignment.spaceAround,
+        gridData: const FlGridData(show: true),
+        borderData: FlBorderData(show: false),
+        titlesData: FlTitlesData(
+          rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+          topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+          bottomTitles: AxisTitles(
+            sideTitles: SideTitles(
+              showTitles: true,
+              interval: 1,
+              getTitlesWidget: (value, meta) {
+                final index = value.toInt();
+                if (index < 0 || index >= entries.length) {
+                  return const SizedBox.shrink();
+                }
+                final date = entries[index].date;
+                return Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '${date.day}/${date.month}',
+                    style: const TextStyle(fontSize: 10),
+                  ),
+                );
+              },
+            ),
+          ),
+          leftTitles: AxisTitles(
+            sideTitles: SideTitles(
+              showTitles: true,
+              reservedSize: 34,
+              getTitlesWidget: (value, meta) => Text(
+                value.toStringAsFixed(0),
+                style: const TextStyle(fontSize: 10),
+              ),
+            ),
+          ),
+        ),
+        barGroups: [
+          for (var i = 0; i < entries.length; i++)
+            BarChartGroupData(
+              x: i,
+              barRods: [
+                BarChartRodData(
+                  toY: entries[i].soilMoisture,
+                  width: 9,
+                  borderRadius: BorderRadius.circular(4),
+                  color: scheme.tertiary,
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _WindChart extends StatelessWidget {
   const _WindChart({required this.entries, required this.unit});
 
@@ -932,6 +1063,13 @@ class _DailyStripCard extends StatelessWidget {
                               'Wind ${entry.windSpeedMax.toStringAsFixed(0)} ${units.windSpeed}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Soil ${entry.soilMoisture.toStringAsFixed(1)} mm',
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: Theme.of(context).colorScheme.tertiary,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -947,14 +1085,20 @@ class _DailyStripCard extends StatelessWidget {
 }
 
 class _AdviceCard extends StatelessWidget {
-  const _AdviceCard({required this.loading, required this.text});
+  const _AdviceCard({
+    required this.loading,
+    required this.text,
+    required this.onRefresh,
+  });
 
   final bool loading;
   final String? text;
+  final VoidCallback? onRefresh;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
 
     return Container(
       padding: const EdgeInsets.all(18),
@@ -965,11 +1109,22 @@ class _AdviceCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Crop suitability',
-            style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.cropSuitability,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                 ),
+              ),
+              IconButton.outlined(
+                onPressed: loading ? null : onRefresh,
+                icon: const Icon(Icons.refresh_rounded),
+                tooltip: l10n.refreshWeather,
+              ),
+            ],
           ),
           const SizedBox(height: 8),
           if (loading)
@@ -979,7 +1134,7 @@ class _AdviceCard extends StatelessWidget {
             )
           else
             Text(
-              text ?? 'No advisory available yet.',
+              text ?? l10n.noAdvisoryAvailable,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
         ],
@@ -989,28 +1144,47 @@ class _AdviceCard extends StatelessWidget {
 }
 
 class _MetricTile extends StatelessWidget {
-  const _MetricTile({required this.label, required this.value});
+  const _MetricTile({
+    required this.label,
+    required this.value,
+    this.icon,
+    this.color,
+  });
 
   final String label;
   final String value;
+  final IconData? icon;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final tileBgColor = color?.withValues(alpha: 0.1) ?? scheme.primary.withValues(alpha: 0.08);
+    final iconColor = color ?? scheme.primary;
+    
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: scheme.primary.withValues(alpha: 0.08),
+        color: tileBgColor,
         borderRadius: BorderRadius.circular(14),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurface.withValues(alpha: 0.68),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[Icon(icon, size: 14, color: iconColor), const SizedBox(width: 4)],
+              Expanded(
+                child: Text(
+                  label,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurface.withValues(alpha: 0.68),
+                      ),
+                  overflow: TextOverflow.ellipsis,
                 ),
+              ),
+            ],
           ),
           const SizedBox(height: 4),
           Text(
@@ -1032,6 +1206,7 @@ class _WeatherBundle {
     required this.current,
     required this.units,
     required this.combined,
+    required this.hourlyMoisture,
   });
 
   final _LocationResult location;
@@ -1039,6 +1214,7 @@ class _WeatherBundle {
   final _CurrentWeather current;
   final _WeatherUnits units;
   final List<_DailyWeather> combined;
+  final List<double> hourlyMoisture; // Average hourly soil moisture
 
   List<_DailyWeather> get history {
     final today = DateTime.now();
@@ -1061,17 +1237,38 @@ class _WeatherBundle {
     final current = json['current'] as Map<String, dynamic>;
     final currentUnits = json['current_units'] as Map<String, dynamic>;
     final daily = json['daily'] as Map<String, dynamic>;
+    final hourly = json['hourly'] as Map<String, dynamic>?;
+
+    // Extract hourly soil moisture data (average of available layers)
+    List<double> hourlyMoisture = [];
+    if (hourly != null) {
+      final moisture1 = _toDoubleList(hourly['soil_moisture_0_to_1cm'] ?? []);
+      final moisture2 = _toDoubleList(hourly['soil_moisture_1_to_3cm'] ?? []);
+      final moisture3 = _toDoubleList(hourly['soil_moisture_3_to_9cm'] ?? []);
+      
+      int maxLength = [moisture1.length, moisture2.length, moisture3.length]
+          .fold(0, (max, len) => len > max ? len : max);
+      
+      for (int i = 0; i < maxLength; i++) {
+        double sum = 0;
+        int count = 0;
+        if (i < moisture1.length) { sum += moisture1[i]; count++; }
+        if (i < moisture2.length) { sum += moisture2[i]; count++; }
+        if (i < moisture3.length) { sum += moisture3[i]; count++; }
+        hourlyMoisture.add(count > 0 ? sum / count : 0);
+      }
+    }
 
     return _WeatherBundle(
       location: location,
       timezone: json['timezone'] as String? ?? location.timezone ?? 'auto',
       current: _CurrentWeather(
-        temperature: (current['temperature_2m'] as num).toDouble(),
-        humidity: (current['relative_humidity_2m'] as num).toDouble(),
-        apparentTemperature: (current['apparent_temperature'] as num).toDouble(),
-        precipitation: (current['precipitation'] as num).toDouble(),
-        windSpeed: (current['wind_speed_10m'] as num).toDouble(),
-        weatherCode: (current['weather_code'] as num).toInt(),
+        temperature: ((current['temperature_2m'] ?? 0) as num).toDouble(),
+        humidity: ((current['relative_humidity_2m'] ?? 0) as num).toDouble(),
+        apparentTemperature: ((current['apparent_temperature'] ?? 0) as num).toDouble(),
+        precipitation: ((current['precipitation'] ?? 0) as num).toDouble(),
+        windSpeed: ((current['wind_speed_10m'] ?? 0) as num).toDouble(),
+        weatherCode: ((current['weather_code'] ?? 0) as num).toInt(),
       ),
       units: _WeatherUnits(
         temperature: currentUnits['temperature_2m'] as String,
@@ -1080,6 +1277,7 @@ class _WeatherBundle {
         precipitation: currentUnits['precipitation'] as String,
       ),
       combined: _DailyWeather.listFromJson(daily),
+      hourlyMoisture: hourlyMoisture,
     );
   }
 }
@@ -1159,6 +1357,7 @@ class _DailyWeather {
     required this.precipitationProbability,
     required this.windSpeedMax,
     required this.weatherCode,
+    required this.soilMoisture,
   });
 
   final DateTime date;
@@ -1168,6 +1367,7 @@ class _DailyWeather {
   final double precipitationProbability;
   final double windSpeedMax;
   final int weatherCode;
+  final double soilMoisture;
 
   double get averageTemp => (maxTemp + minTemp) / 2;
 
@@ -1180,9 +1380,10 @@ class _DailyWeather {
     final precipitation = _toDoubleList(json['precipitation_sum']);
     final probability = _toDoubleList(json['precipitation_probability_max']);
     final wind = _toDoubleList(json['wind_speed_10m_max']);
-    final weatherCode = (json['weather_code'] as List<dynamic>)
-        .map((value) => (value as num).toInt())
+    final weatherCode = ((json['weather_code'] as List<dynamic>?) ?? [])
+        .map((value) => ((value ?? 0) as num).toInt())
         .toList();
+    final soilMoisture = _toDoubleList(json['soil_moisture_0_to_10cm'] ?? []);
 
     return List<_DailyWeather>.generate(
       time.length,
@@ -1194,14 +1395,16 @@ class _DailyWeather {
         precipitationProbability: probability[index],
         windSpeedMax: wind[index],
         weatherCode: weatherCode[index],
+        soilMoisture: index < soilMoisture.length ? soilMoisture[index] : 0,
       ),
     );
   }
 }
 
 List<double> _toDoubleList(dynamic values) {
-  final list = values as List<dynamic>;
-  return list.map((value) => (value as num).toDouble()).toList();
+  final list = values as List<dynamic>?;
+  if (list == null) return [];
+  return list.map((value) => ((value ?? 0) as num).toDouble()).toList();
 }
 
 double _average(Iterable<double> values) {
@@ -1212,15 +1415,36 @@ double _average(Iterable<double> values) {
 
 String? _sanitizeModelText(String? text) {
   if (text == null) return null;
-  return text
-      .replaceAll(
-        RegExp(r'<think\b[^>]*>.*?</think>', caseSensitive: false, dotAll: true),
-        '',
+  var cleaned = text;
+  cleaned = cleaned.replaceAll(
+    RegExp(r'<think\b[^>]*>.*?</think>', caseSensitive: false, dotAll: true),
+    '',
+  );
+  cleaned = cleaned.replaceAll(
+    RegExp(r'</?think\b[^>]*>', caseSensitive: false),
+    '',
+  );
+  cleaned = cleaned.replaceAll(
+    RegExp(r'</?thinking[^>]*>', caseSensitive: false),
+    '',
+  );
+  final filteredLines = cleaned
+      .split('\n')
+      .where(
+        (line) => !RegExp(
+          r'^\s*(thinking|reasoning|thought process|internal reasoning)\b',
+          caseSensitive: false,
+        ).hasMatch(line.trim()),
       )
-      .replaceAll(RegExp(r'</?think\b[^>]*>', caseSensitive: false), '')
-      .replaceAll(RegExp(r'^\s*thinking[:\s-]*', caseSensitive: false), '')
-      .replaceAll('*', '')
-      .trim();
+      .toList();
+  cleaned = filteredLines.join('\n');
+  cleaned = cleaned.replaceAll(
+    RegExp(r'```(?:text)?', caseSensitive: false),
+    '',
+  );
+  cleaned = cleaned.replaceAll('*', '');
+  cleaned = cleaned.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  return cleaned.isEmpty ? null : cleaned;
 }
 
 extension<T> on List<T> {

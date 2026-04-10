@@ -1,260 +1,239 @@
 from __future__ import annotations
 
-import argparse
 import json
-import os
-import ssl
-import subprocess
-import sys
-import time
-from datetime import date, datetime
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlencode
-from urllib.error import URLError
-from urllib.request import Request, urlopen
+
+import torch
+from torch import Tensor, nn
+from torch.utils.mobile_optimizer import optimize_for_mobile
 
 
-ENV_PATH = Path(".env")
-DEFAULT_RESOURCE_ID = "9ef84268-d588-465a-a308-a864a43d0070"
-API_BASE_PREFIX = "https://api.data.gov.in/resource/"
+IMAGE_SIZE = 224
+MODELS_DIR = Path("assets/models")
+MANIFEST_PATH = MODELS_DIR / "model_manifest.json"
+COMMON_LABELS = [
+    "Apple___Apple_scab",
+    "Apple___Black_rot",
+    "Apple___Cedar_apple_rust",
+    "Apple___healthy",
+    "Blueberry___healthy",
+    "Cherry___Powdery_mildew",
+    "Cherry___healthy",
+    "Corn___Cercospora_leaf_spot Gray_leaf_spot",
+    "Corn___Common_rust",
+    "Corn___Northern_Leaf_Blight",
+    "Corn___healthy",
+    "Grape___Black_rot",
+    "Grape___Esca_(Black_Measles)",
+    "Grape___Leaf_blight_(Isariopsis_Leaf_Spot)",
+    "Grape___healthy",
+]
 
 
-def load_env_file(path: Path) -> None:
-    if not path.exists():
-        return
-
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip("'").strip('"'))
+@dataclass(frozen=True)
+class ModelSpec:
+    source: Path
+    output: Path
+    display_name: str
+    kind: str
 
 
-def format_arrival_date(value: date) -> str:
-    return value.strftime("%d/%m/%Y")
+MODEL_SPECS = [
+    ModelSpec(
+        source=MODELS_DIR / "best_15_student_raw.pt",
+        output=MODELS_DIR / "best_15_student_mobile.ptl",
+        display_name="Student Raw",
+        kind="ultralytics",
+    ),
+    ModelSpec(
+        source=MODELS_DIR / "best_15_teacher.pt",
+        output=MODELS_DIR / "best_15_teacher_mobile.ptl",
+        display_name="Teacher",
+        kind="ultralytics",
+    ),
+    ModelSpec(
+        source=MODELS_DIR / "best_fc_teacher_reduced.pt",
+        output=MODELS_DIR / "best_fc_teacher_reduced_mobile.ptl",
+        display_name="Teacher Reduced",
+        kind="ultralytics",
+    ),
+    ModelSpec(
+        source=MODELS_DIR / "student_distillated.pth",
+        output=MODELS_DIR / "student_distillated_mobile.ptl",
+        display_name="Student Distillated",
+        kind="distilled",
+    ),
+]
 
 
-def build_url(
-    *,
-    resource_id: str,
-    api_key: str,
-    state: str | None,
-    district: str | None,
-    arrival_date: str | None,
-    commodity: str | None,
-    limit: int,
-) -> str:
-    query: dict[str, str] = {
-        "api-key": api_key,
-        "format": "json",
-        "limit": str(limit),
+class ClassificationTensorWrapper(nn.Module):
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: Tensor) -> Tensor:
+        output = self.model(x)
+        if isinstance(output, (tuple, list)):
+            return output[0]
+        if isinstance(output, dict):
+            if "logits" in output:
+                return output["logits"]
+            return next(iter(output.values()))
+        return output
+
+
+class ConvBNAct(nn.Module):
+    def __init__(self, c1: int, c2: int, k: int = 1, s: int = 1) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(c1, c2, k, s, k // 2, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.act(self.bn(self.conv(x)))
+
+
+class Bottleneck(nn.Module):
+    def __init__(self, c: int) -> None:
+        super().__init__()
+        self.cv1 = ConvBNAct(c, c, 3, 1)
+        self.cv2 = ConvBNAct(c, c, 3, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.cv2(self.cv1(x))
+
+
+class C2f(nn.Module):
+    def __init__(self, c1: int, c2: int, n: int) -> None:
+        super().__init__()
+        hidden = c2 // 2
+        self.cv1 = ConvBNAct(c1, hidden * 2, 1, 1)
+        self.cv2 = ConvBNAct(hidden * (2 + n), c2, 1, 1)
+        self.m = nn.ModuleList(Bottleneck(hidden) for _ in range(n))
+
+    def forward(self, x: Tensor) -> Tensor:
+        chunks = list(self.cv1(x).chunk(2, dim=1))
+        for block in self.m:
+            chunks.append(block(chunks[-1]))
+        return self.cv2(torch.cat(chunks, dim=1))
+
+
+class SPPF(nn.Module):
+    def __init__(self, c1: int, c2: int, k: int = 5) -> None:
+        super().__init__()
+        hidden = c1 // 2
+        self.cv1 = ConvBNAct(c1, hidden, 1, 1)
+        self.cv2 = ConvBNAct(hidden * 4, c2, 1, 1)
+        self.pool = nn.MaxPool2d(kernel_size=k, stride=1, padding=k // 2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = self.cv1(x)
+        y1 = self.pool(x)
+        y2 = self.pool(y1)
+        y3 = self.pool(y2)
+        return self.cv2(torch.cat([x, y1, y2, y3], dim=1))
+
+
+class DistilledStudentModel(nn.Module):
+    def __init__(self, num_classes: int = 15) -> None:
+        super().__init__()
+        self.stem = ConvBNAct(3, 16, 3, 2)
+        self.stage1_conv = ConvBNAct(16, 32, 3, 2)
+        self.stage1_c2f = C2f(32, 32, 1)
+        self.stage2_conv = ConvBNAct(32, 64, 3, 2)
+        self.stage2_c2f = C2f(64, 64, 2)
+        self.stage3_conv = ConvBNAct(64, 128, 3, 2)
+        self.stage3_c2f = C2f(128, 128, 2)
+        self.stage4_conv = ConvBNAct(128, 256, 3, 2)
+        self.stage4_c2f = C2f(256, 256, 1)
+        self.sppf = SPPF(256, 256)
+        self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Dropout(p=0.0),
+            nn.Linear(256, num_classes),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = self.stem(x)
+        x = self.stage1_conv(x)
+        x = self.stage1_c2f(x)
+        x = self.stage2_conv(x)
+        x = self.stage2_c2f(x)
+        x = self.stage3_conv(x)
+        x = self.stage3_c2f(x)
+        x = self.stage4_conv(x)
+        x = self.stage4_c2f(x)
+        x = self.sppf(x)
+        return self.head(x)
+
+
+def normalize_label(label: str) -> str:
+    return label.replace("___", " - ").replace("_", " ").replace("  ", " ").strip()
+
+
+def load_ultralytics_model(path: Path) -> tuple[nn.Module, list[str]]:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"Expected checkpoint dict for {path.name}")
+
+    model = checkpoint.get("ema") or checkpoint.get("model")
+    if model is None:
+        raise KeyError(f"No model found inside {path.name}")
+
+    names = getattr(model, "names", None) or {}
+    labels = [
+        normalize_label(names[index])
+        for index in sorted(names)
+    ] if names else [normalize_label(label) for label in COMMON_LABELS]
+    return ClassificationTensorWrapper(model.float().eval()).eval(), labels
+
+
+def load_distilled_model(path: Path) -> tuple[nn.Module, list[str]]:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    state_dict = checkpoint["model_state_dict"]
+    model = DistilledStudentModel(num_classes=len(COMMON_LABELS))
+    model.load_state_dict(state_dict)
+    return model.eval(), [normalize_label(label) for label in COMMON_LABELS]
+
+
+def export_mobile_model(model: nn.Module, output: Path) -> None:
+    example = torch.randn(1, 3, IMAGE_SIZE, IMAGE_SIZE)
+    with torch.inference_mode():
+        traced = torch.jit.trace(model, example, strict=False)
+        frozen = torch.jit.freeze(traced)
+        optimized = optimize_for_mobile(frozen)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    optimized._save_for_lite_interpreter(str(output))
+
+
+def build_manifest_entry(spec: ModelSpec, labels: list[str]) -> dict[str, object]:
+    return {
+        "id": spec.output.stem,
+        "display_name": spec.display_name,
+        "asset_path": spec.output.as_posix(),
+        "labels": labels,
+        "num_classes": len(labels),
     }
-    if state:
-        query["filters[State]"] = state
-    if district:
-        query["filters[District]"] = district
-    if arrival_date:
-        query["filters[Arrival_Date]"] = arrival_date
-    if commodity:
-        query["filters[Commodity]"] = commodity
-    return f"{API_BASE_PREFIX}{resource_id}?{urlencode(query)}"
 
 
-def fetch_mandi_data(url: str) -> dict[str, Any]:
-    request = Request(url, headers={"accept": "application/json"})
-    with urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
+def convert_all_models() -> list[dict[str, object]]:
+    manifest: list[dict[str, object]] = []
 
+    for spec in MODEL_SPECS:
+        if spec.kind == "ultralytics":
+          model, labels = load_ultralytics_model(spec.source)
+        else:
+          model, labels = load_distilled_model(spec.source)
+        export_mobile_model(model, spec.output)
+        manifest.append(build_manifest_entry(spec, labels))
+        print(f"Exported {spec.source.name} -> {spec.output.name}")
 
-def fetch_with_retries(url: str, retries: int, retry_delay: float) -> dict[str, Any]:
-    last_error: Exception | None = None
-
-    for attempt in range(1, retries + 1):
-        try:
-            return fetch_mandi_data(url)
-        except (URLError, ssl.SSLError, TimeoutError, ConnectionResetError) as error:
-            last_error = error
-            if attempt == retries:
-                break
-            print(
-                f"Attempt {attempt} failed: {error}. Retrying in {retry_delay:.0f}s...",
-                file=sys.stderr,
-            )
-            time.sleep(retry_delay)
-
-    if last_error is not None:
-        print(
-            "Python request path failed. Trying curl fallback...",
-            file=sys.stderr,
-        )
-        return fetch_with_curl(url, retries=retries, retry_delay=retry_delay)
-
-    raise RuntimeError("Request failed without a captured error.")
-
-
-def fetch_with_curl(url: str, retries: int, retry_delay: float) -> dict[str, Any]:
-    command = [
-        "curl",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--retry",
-        str(max(1, retries)),
-        "--retry-all-errors",
-        "--retry-delay",
-        str(max(1, int(retry_delay))),
-        "--connect-timeout",
-        "30",
-        "--header",
-        "accept: application/json",
-        url,
-    ]
-    completed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return json.loads(completed.stdout)
-
-
-def print_summary(payload: dict[str, Any]) -> None:
-    records = payload.get("records", [])
-    print(f"Total records: {len(records)}")
-    if not records:
-        return
-
-    sample = records[0]
-    known_market_keys = {
-        "Commodity",
-        "Market",
-        "Variety",
-        "Arrival_Date",
-        "Min_Price",
-        "Modal_Price",
-        "Max_Price",
-    }
-
-    if not known_market_keys.intersection(sample):
-        print()
-        print("Sample record keys:")
-        print(", ".join(sorted(sample.keys())))
-        print()
-        print("Sample records:")
-        for index, record in enumerate(records[:3], start=1):
-            print(f"{index:>2}. {json.dumps(record, ensure_ascii=False)}")
-        return
-
-    print()
-    print("Top records:")
-    for index, record in enumerate(records[:10], start=1):
-        commodity = record.get("Commodity", "Unknown")
-        market = record.get("Market", "Unknown market")
-        variety = record.get("Variety", "Unknown variety")
-        modal = record.get("Modal_Price", "-")
-        minimum = record.get("Min_Price", "-")
-        maximum = record.get("Max_Price", "-")
-        arrival_date = record.get("Arrival_Date", "-")
-        print(
-            f"{index:>2}. {commodity} | {market} | {variety} | "
-            f"date {arrival_date} | min {minimum} | modal {modal} | max {maximum}"
-        )
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Quick mandi API tester for data.gov.in",
-    )
-    parser.add_argument("--state", default="Maharashtra")
-    parser.add_argument("--district", default="Palghar")
-    parser.add_argument(
-        "--date",
-        dest="arrival_date",
-        default=date.today().isoformat(),
-        help="Use YYYY-MM-DD. Default is today.",
-    )
-    parser.add_argument("--commodity", default=None)
-    parser.add_argument("--limit", type=int, default=10)
-    parser.add_argument(
-        "--no-filters",
-        action="store_true",
-        help="Call the endpoint without state, district, or date filters.",
-    )
-    parser.add_argument(
-        "--resource-id",
-        default=os.environ.get("DATA_GOV_RESOURCE_ID", DEFAULT_RESOURCE_ID),
-    )
-    parser.add_argument("--retries", type=int, default=3)
-    parser.add_argument("--retry-delay", type=float, default=1.0)
-    parser.add_argument(
-        "--raw",
-        action="store_true",
-        help="Print the full JSON payload instead of the compact summary.",
-    )
-    return parser.parse_args()
-
-
-def main() -> int:
-    load_env_file(ENV_PATH)
-    args = parse_args()
-
-    api_key = os.environ.get("DATA_GOV_API_KEY", "").strip()
-    if not api_key:
-        print("Missing DATA_GOV_API_KEY in .env", file=sys.stderr)
-        return 1
-
-    try:
-        selected_date = datetime.strptime(args.arrival_date, "%Y-%m-%d").date()
-    except ValueError:
-        print("Date must be in YYYY-MM-DD format.", file=sys.stderr)
-        return 1
-
-    filter_state = None if args.no_filters else args.state
-    filter_district = None if args.no_filters else args.district
-    filter_date = None if args.no_filters else format_arrival_date(selected_date)
-
-    url = build_url(
-        resource_id=args.resource_id,
-        api_key=api_key,
-        state=filter_state,
-        district=filter_district,
-        arrival_date=filter_date,
-        commodity=args.commodity,
-        limit=max(1, args.limit),
-    )
-
-    if args.no_filters:
-        print("Requesting data without filters")
-    else:
-        print(f"Requesting mandi data for {args.state} / {args.district}")
-    print(f"Resource ID: {args.resource_id}")
-    if not args.no_filters:
-        print(f"Arrival date: {format_arrival_date(selected_date)}")
-    if args.commodity:
-        print(f"Commodity: {args.commodity}")
-    print()
-    print(url)
-    print()
-
-    try:
-        payload = fetch_with_retries(
-            url,
-            retries=max(1, args.retries),
-            retry_delay=max(0.5, args.retry_delay),
-        )
-    except Exception as error:
-        print(f"Request failed: {error}", file=sys.stderr)
-        return 1
-
-    if args.raw:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
-    else:
-        print_summary(payload)
-
-    return 0
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"Wrote manifest to {MANIFEST_PATH}")
+    return manifest
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    convert_all_models()

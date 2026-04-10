@@ -8,11 +8,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:cropai/app.dart';
+import 'package:kisanai/app.dart';
+import 'package:kisanai/services/language_provider.dart';
 
 void main() {
   testWidgets('app renders home shell', (WidgetTester tester) async {
-    await tester.pumpWidget(const CropAIApp());
+    final languageProvider = LanguageProvider();
+    await tester.pumpWidget(CropAIApp(languageProvider: languageProvider));
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('CropAI Field Desk'), findsOneWidget);

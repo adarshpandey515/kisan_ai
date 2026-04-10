@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Cropai</string>
+	<string>kisan ai</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>cropai</string>
+	<string>kisanai</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -25,11 +25,11 @@
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Allow CropAI to use the camera to capture leaf images for disease detection.</string>
+	<string>Allow kisan ai to use the camera to capture leaf images for disease detection.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Allow CropAI to access your photo library to analyze crop images.</string>
+	<string>Allow kisan ai to access your photo library to analyze crop images.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Allow CropAI to save analysis snapshots to your photo library.</string>
+	<string>Allow kisan ai to save analysis snapshots to your photo library.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
